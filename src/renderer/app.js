@@ -138,6 +138,7 @@ function route() {
   if (snapshot) {
     renderGlobalError(snapshot.status);
     if (page === 'queries') loadQueries({ reset: true }).catch(e => toast(e.message, true));
+    if (page === 'settings') loadDiagnostics();
     updateNewPill();
     if (page === 'dashboard') chart?.resize();
   }
@@ -848,6 +849,27 @@ $('#import-rules')?.addEventListener('click', async () => {
   } catch (err) { toast(err.message, true); }
 });
 $('#quit-app').addEventListener('click', () => api.call('app:quit'));
+
+/* ---------- Diagnostics ---------- */
+async function loadDiagnostics() {
+  try {
+    const d = await api.call('diagnostics:get');
+    if (!changed('diagnostics', [d, window.LeiseI18n.lang()])) return;
+    const status = $('#diag-status'), list = $('#diag-list');
+    const latest = d.entries[0];
+    let line = d.total ? t('diag.some', { count: number(d.total), time: latest?.time ? date(latest.time) : '–' }) : t('diag.none');
+    if (d.restarts) line += ' ' + t('diag.restarts', { count: number(d.restarts) });
+    status.className = `approval-status status-text ${d.total || d.restarts ? 'tone-warning' : 'tone-success'}`;
+    $('#diag-status-text').textContent = line;
+    list.hidden = !d.entries.length;
+    list.innerHTML = d.entries.slice(0, 12).map(e => `<li><time>${e.time ? esc(date(e.time)) : '–'}</time><span class="diag-source">${esc(e.source === 'dienst' ? t('diag.service') : t('diag.app'))}</span><code>${esc(te(e.message.slice(0, 400)))}</code></li>`).join('');
+  } catch (err) { toast(err.message, true); }
+}
+$('#diag-save').addEventListener('click', e => quietly(action(e.currentTarget, async () => {
+  const result = await api.call('diagnostics:save');
+  if (!result.canceled) toast(t('toast.diagSaved'));
+})));
+document.documentElement.addEventListener('leise-lang', () => { if (page === 'settings') loadDiagnostics(); });
 // The encrypted-DNS hint can be closed; "Gut zu wissen" in the settings brings it back.
 const BYPASS_KEY = 'leise.bypassHintHidden';
 function showBypassHint(visible) {
@@ -899,10 +921,20 @@ document.documentElement.addEventListener('prefs-changed', () => {
   $$('[data-pref]').forEach(g => press(g, '[data-value]', b => b.dataset.value === prefs.get(g.dataset.pref)));
 });
 
-api.onChange(() => scheduleRefresh(120));
+// While the window is hidden (in the tray) nothing is fetched; it catches up when shown.
+let stale = false;
+api.onChange(() => { if (document.hidden) stale = true; else scheduleRefresh(120); });
 api.onQuery(() => {
+  if (document.hidden) { stale = true; return; }
   scheduleRefresh();
   if (feed && page === 'queries' && !liveTimer) liveTimer = setTimeout(() => { liveTimer = null; loadQueries().catch(e => toast(e.message, true)); }, 250);
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !stale) return;
+  stale = false;
+  scheduleRefresh(0);
+  if (page === 'queries' && feed) loadQueries({ reset: true }).catch(e => toast(e.message, true));
+  if (page === 'settings') loadDiagnostics();
 });
 // Keep the remaining pause time current.
 setInterval(() => { if (snapshot?.status.mode.kind === 'timed') renderStatus(snapshot.status); }, 15000);

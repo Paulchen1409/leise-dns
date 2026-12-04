@@ -228,6 +228,15 @@ main {
   font: 13px/1.5 "Cascadia Mono", Consolas, monospace; color: var(--text-2);
   background: var(--fill-1); border-radius: var(--r-md);
 }
+.diag-list {
+  list-style: none; margin: 12px 0 0; padding: 4px 0; max-height: 260px; overflow: auto;
+  background: var(--fill-1); border-radius: var(--r-md);
+}
+.diag-list li { display: grid; grid-template-columns: auto auto 1fr; gap: 4px 10px; align-items: baseline; padding: 8px 14px; font-size: var(--fs-footnote); color: var(--text-2); }
+.diag-list li + li { border-top: 1px solid var(--fill-1); }
+.diag-list time { color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.diag-list .diag-source { color: var(--text-3); white-space: nowrap; }
+.diag-list code { min-width: 0; overflow-wrap: anywhere; font: 12.5px/1.45 "Cascadia Mono", Consolas, monospace; }
 
 /* ---------- Protection hero ---------- */
 /* The state colour lives as light *behind* the glass; the material blurs and

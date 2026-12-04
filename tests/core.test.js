@@ -77,7 +77,7 @@ test('Fehlgeschlagene Listenupdates erhalten die letzte funktionierende Version'
     await assert.rejects(filters.update('stevenblack'));assert.equal(store.reason('ads.example.com'),'Filterliste');assert.ok(store.lists().find(l=>l.id==='stevenblack').error);assert.equal(filters.busy.size,0);
     global.fetch=async()=>({ok:true,url:'https://example.com',body:(async function*(){yield Buffer.from('new.example.com\n');})()});
     await filters.update('stevenblack');assert.equal(store.reason('new.example.com'),'Filterliste');assert.equal(store.reason('ads.example.com'),null);
-    filters.toggle('stevenblack',false);assert.equal(store.reason('new.example.com'),null);
+    await filters.toggle('stevenblack',false);assert.equal(store.reason('new.example.com'),null);
     assert.throws(()=>filters.add('test','http://example.com'),/HTTPS/);
   }finally{global.fetch=original;store.close();}
 });
@@ -103,9 +103,9 @@ test('Autoupdate: täglich fällig, holt Verpasstes nach, wartet nach Fehlern un
     assert.deepEqual(filters.due(now).map(l=>l.id).sort(),['phishingarmy','stevenblack','urlhaus']);
     updated('stevenblack',now-3600000);updated('urlhaus',now-21*86400000);updated('phishingarmy',now-86400000);
     assert.deepEqual(filters.due(now).map(l=>l.id).sort(),['phishingarmy','urlhaus']);
-    filters.toggle('urlhaus',false);filters.toggle('phishingarmy',false);
+    await filters.toggle('urlhaus',false);await filters.toggle('phishingarmy',false);
     assert.deepEqual(filters.due(now),[]);
-    filters.toggle('urlhaus',true);
+    await filters.toggle('urlhaus',true);
     // Failure: reported at the list in plain words, no new attempt within the hour, one after it.
     global.fetch=async()=>{throw new TypeError('fetch failed');};
     await filters.autoUpdate();
@@ -328,4 +328,74 @@ test('Abgelaufene Pause startet erneut; fehlgeschlagene Rücksetzung schaltet ni
     await service.setMode('restart');
   }finally{await service.close();}
   const reopened=new Service(dir,{port:0,dns});assert.equal(reopened.mode.kind,'active');assert.equal(reopened.store.get('configuredOnce'),true);await reopened.close();fs.rmSync(dir,{recursive:true,force:true});
+});
+
+test('Firefox-Kanarie: automatisches DoH wird bei aktivem Schutz abgeschaltet, Erlauben und Pause wirken',async()=>{
+  const upstream=await mockUpstream();const store=new Store(':memory:');
+  const proxy=new DnsProxy({store,port:0,hosts:['127.0.0.1'],upstreamPort:upstream.port,timeout:100});proxy.upstream=()=>'127.0.0.1';
+  const entries=[];proxy.on('query',e=>entries.push(e));
+  const ask=async name=>packet.decode(await proxy.handle(packet.encode({type:'query',id:5,flags:packet.RECURSION_DESIRED,questions:[{name,type:'A'}]})));
+  try {
+    assert.equal((await ask('use-application-dns.net')).rcode,'NXDOMAIN');
+    assert.equal(upstream.calls,0);
+    assert.equal(entries.at(-1).status,'blocked');assert.match(entries.at(-1).reason,/Firefox/);
+    proxy.active=()=>false;
+    assert.notEqual((await ask('use-application-dns.net')).rcode,'NXDOMAIN');assert.equal(upstream.calls,1);
+    proxy.active=()=>true;store.addRule('white','use-application-dns.net');
+    assert.notEqual((await ask('use-application-dns.net')).rcode,'NXDOMAIN');assert.equal(upstream.calls,2);
+  }finally{await upstream.close();store.close();}
+});
+
+test('Protokoll: Antworten warten nicht auf die Datenbank; erlaubte Anfragen kürzer, Sperren und Fehler länger',()=>{
+  const store=new Store(':memory:');const keep=[Store.KEEP_ALL,Store.KEEP_MAX];Store.KEEP_ALL=5;Store.KEEP_MAX=12;
+  try {
+    const e=store.enqueue({domain:'a.example',type:'A',status:'allowed',reason:'',ms:1});
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM queries').get().n,0);
+    assert.equal(store.queries({}).length,1);assert.ok(e.id>0);
+    for(let i=0;i<10;i++)store.log({domain:`ok${i}.example`,type:'A',status:'allowed',ms:1});
+    for(let i=0;i<4;i++)store.log({domain:`ad${i}.example`,type:'A',status:'blocked',reason:'Filterliste',ms:0});
+    store.log({domain:'fail.example',type:'A',status:'error',reason:'x',ms:0});
+    store.prune();
+    const left=store.queries({}).map(r=>r.domain);
+    assert.ok(left.includes('ad0.example') && left.includes('fail.example'));
+    assert.ok(!left.includes('a.example') && !left.includes('ok0.example'));
+    for(let i=0;i<20;i++)store.log({domain:`ad-late${i}.example`,type:'A',status:'blocked',ms:0});
+    store.prune();assert.ok(store.queries({}).length<=13);
+    store.log({domain:'old.example',type:'A',status:'blocked',ms:0,time:Date.now()-8*86400000});store.prune();
+    assert.ok(!store.queries({}).some(r=>r.domain==='old.example'));
+  } finally {[Store.KEEP_ALL,Store.KEEP_MAX]=keep;store.close();}
+});
+
+test('Listen-Update in einer Datenbankdatei läuft im Hintergrund-Thread und hält DNS nicht auf',async()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'leise-list-'));const store=new Store(path.join(dir,'t.sqlite'));
+  try {
+    const big=Array.from({length:120000},(_,i)=>`d${i}.example.com`).join('\n');
+    let max=0,last=performance.now();const iv=setInterval(()=>{const n=performance.now();max=Math.max(max,n-last);last=n;},1);
+    const logging=setInterval(()=>store.enqueue({domain:'x.example',type:'A',status:'allowed',ms:0}),5);
+    assert.equal(await store.importList('stevenblack',Buffer.from(big)),true);
+    clearInterval(iv);clearInterval(logging);
+    assert.ok(max<150,`Hauptthread stand ${Math.round(max)} ms`);
+    assert.equal(await store.importList('stevenblack',Buffer.from(big)),false);
+    await store.reloadLists();assert.equal(store.reason('sub.d5.example.com'),'Filterliste');
+    await assert.rejects(store.importList('stevenblack',Buffer.from('# leer\n'),{}),/Keine nutzbaren/);
+    await assert.rejects(store.importList('stevenblack',Buffer.from('a.example.com\n'),{guarded:true,count:120000}),/ungewöhnlich klein/);
+    assert.ok(store.queries({}).length>0);
+  } finally {store.close();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('Fehlerprotokoll: neueste zuerst, liest auch das Format von 0.7.3 und bleibt klein',()=>{
+  const {errorLog}=require('../src/core/error-log');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'leise-log-'));
+  try {
+    fs.writeFileSync(path.join(dir,'error.log'),'2026-12-01T10:00:00.000Z uncaughtException: TypeError: Invalid URL\n    at new URL (node:internal/url:1)\n');
+    const log=errorLog(dir);
+    log.write('dienst',new Error('Zweiter Fehler'));log.write('app','Dritter');
+    const {total,entries}=log.read(10);
+    assert.equal(total,3);
+    assert.equal(entries[0].message,'Dritter');assert.equal(entries[1].source,'dienst');
+    assert.match(entries[2].message,/Invalid URL \| at new URL/);assert.equal(entries[2].time,Date.parse('2026-12-01T10:00:00.000Z'));
+    fs.appendFileSync(log.file,'x'.repeat(600*1024)+'\n');log.write('app','Nach dem Umbenennen');
+    assert.ok(fs.existsSync(log.file+'.old'));assert.equal(log.read(1).entries[0].message,'Nach dem Umbenennen');
+    assert.match(log.text(),/Dritter[\s\S]*Nach dem Umbenennen/);
+  } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });

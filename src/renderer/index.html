@@ -39,7 +39,7 @@
         <div class="local-title"><i data-icon="computer"></i><span data-i18n="local.title">Nur auf diesem PC</span></div>
         <p data-i18n="local.text">Router und Heimnetz bleiben unverändert. Regeln und Statistiken bleiben auf diesem Gerät.</p>
       </div>
-      <p class="version" id="app-version">Leise DNS · Version 0.7.3</p>
+      <p class="version" id="app-version">Leise DNS · Version 0.8.0</p>
     </div>
   </aside>
 
@@ -98,7 +98,7 @@
           <ul class="help-list">
             <li data-i18n-html="bypass.chrome"><b>Chrome und Brave:</b> Einstellungen → Datenschutz und Sicherheit → Sicherheit → „Sicheres DNS verwenden“ aus. Bei Brave heißt die Seite <b>brave://settings/security</b>.</li>
             <li data-i18n-html="bypass.edge"><b>Edge:</b> Einstellungen → Datenschutz, Suche und Dienste → Sicherheit → „Sicheres DNS verwenden“ aus.</li>
-            <li data-i18n-html="bypass.firefox"><b>Firefox:</b> Einstellungen → Datenschutz &amp; Sicherheit → DNS über HTTPS → Aus.</li>
+            <li data-i18n-html="bypass.firefox"><b>Firefox:</b> Das automatische DNS über HTTPS schaltet Leise DNS selbst ab. Steht es bei dir auf „Erhöhter Schutz“ oder „Maximaler Schutz“: Einstellungen → Datenschutz &amp; Sicherheit → DNS über HTTPS → Aus.</li>
             <li data-i18n-html="bypass.windows"><b>Windows 11:</b> Einstellungen → Netzwerk und Internet → WLAN oder Ethernet → DNS-Serverzuweisung → Bearbeiten → „Bevorzugte DNS-Verschlüsselung“ auf „Nur unverschlüsselt“. Unter Windows 10 gibt es diese Verschlüsselung nicht.</li>
           </ul>
           <div class="button-row">
@@ -212,7 +212,7 @@
       </div>
       <button class="new-pill glass glass-thin" id="new-queries" hidden><i data-icon="arrow" class="icon-sm icon-up"></i><span id="new-queries-text" data-i18n="queries.new">Neue Anfragen</span></button>
       <article class="content panel log-panel"><div id="query-table"></div></article>
-      <p class="footnote" data-i18n="queries.footnote">Die neuesten 200 Treffer. Gespeichert werden höchstens 10.000 Anfragen der letzten 7 Tage. CSV und JSON exportieren genau diese gespeicherten Treffer, gefiltert wie die Ansicht. Ein angehaltener Live-Feed pausiert nur die Anzeige.</p>
+      <p class="footnote" data-i18n="queries.footnote">Die neuesten 200 Treffer. Gespeichert werden die letzten 150.000 Anfragen; gesperrte und fehlgeschlagene bleiben die vollen 7 Tage (insgesamt höchstens 500.000). CSV und JSON exportieren genau diese gespeicherten Treffer, gefiltert wie die Ansicht. Ein angehaltener Live-Feed pausiert nur die Anzeige.</p>
     </section>
 
     <!-- Filterlisten -->
@@ -336,6 +336,19 @@
             <button id="open-update" class="btn btn-accent" type="button" hidden data-i18n="ver.open">Release-Seite öffnen</button>
           </div>
           <p class="help" data-i18n="ver.help">Filterlisten erneuern sich von selbst. Die App fragt höchstens einmal am Tag bei GitHub, ob es eine neuere Version gibt, und zeigt die Änderungsnotizen. Installiert wird nichts von allein.</p>
+        </article>
+
+        <article class="content panel form-panel" id="diagnostics">
+          <header class="form-head">
+            <h2 class="panel-title" data-i18n="diag.title">Diagnose</h2>
+            <p class="panel-sub" data-i18n="diag.sub">Unerwartete Fehler werden hier gesammelt, statt die App mit einem Fehlerfenster anzuhalten.</p>
+          </header>
+          <p class="approval-status status-text tone-neutral" id="diag-status"><span class="dot"></span><span id="diag-status-text" data-i18n="checking">Wird geprüft …</span></p>
+          <ol class="diag-list" id="diag-list" hidden></ol>
+          <div class="button-row">
+            <button id="diag-save" class="btn" type="button"><i data-icon="list"></i><span data-i18n="diag.save">Diagnose speichern</span></button>
+          </div>
+          <p class="help" data-i18n="diag.help">Die Datei enthält Version, Schutzstatus, Netzwerkadapter und das Fehlerprotokoll – keine Anfragen und keine Regeln. Ob du sie weitergibst, entscheidest du.</p>
         </article>
 
         <article class="content panel form-panel">

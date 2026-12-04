@@ -1,5 +1,8 @@
 const { DatabaseSync } = require('node:sqlite');
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
 const { normalizeDomain, matches } = require('./domains');
+const { prepareList, applyList } = require('./list-writer');
 // [id, name, url, enabled by default, category]
 const PRESETS = [
   ['stevenblack', 'StevenBlack', 'https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts', 1, 'ads'],
@@ -13,8 +16,12 @@ const PRESETS = [
 const THREATS = { malware: 'Malware', phishing: 'Phishing' };
 class Store {
   constructor(file) {
-    this.db = new DatabaseSync(file);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+    this.file = file; this.db = new DatabaseSync(file);
+    // A list update in the worker thread holds the write lock only briefly; wait for it.
+    this.db.exec('PRAGMA busy_timeout=3000;');
+    // synchronous=NORMAL is safe with WAL (no corruption, at most the last moments are lost on a power cut)
+    // and avoids a disk flush for every commit.
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS rules (domain TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('white','black')));
       CREATE TABLE IF NOT EXISTS lists (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, preset INTEGER DEFAULT 0, updated INTEGER, skipped INTEGER DEFAULT 0, error TEXT);
@@ -37,10 +44,16 @@ class Store {
   get(key, fallback) { const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key); return row ? JSON.parse(row.value) : fallback; }
   set(key, value) { this.db.prepare('INSERT OR REPLACE INTO settings VALUES(?,?)').run(key, JSON.stringify(value)); }
   transaction(fn) { this.db.exec('BEGIN'); try { const r = fn(); this.db.exec('COMMIT'); return r; } catch(e) { this.db.exec('ROLLBACK'); throw e; } }
-  reload() {
+  // Own rules only: a few entries, fast. Changing them must not reload the large filter lists,
+  // which would hold up DNS answers for about a second.
+  reloadRules() {
     this.generation = (this.generation || 0) + 1;
-    this.white = new Set(); this.black = new Set();
-    for (const r of this.db.prepare('SELECT * FROM rules').all()) this[r.kind].add(r.domain);
+    const white = new Set(), black = new Set();
+    for (const r of this.db.prepare('SELECT * FROM rules').all()) (r.kind === 'white' ? white : black).add(r.domain);
+    this.white = white; this.black = black;
+  }
+  reload() {
+    this.reloadRules(); this.listCounts = null;
     this.filtered = new Set();
     for (const r of this.db.prepare('SELECT DISTINCT domain FROM list_domains JOIN lists ON lists.id=list_domains.list_id WHERE enabled=1').all()) this.filtered.add(r.domain);
     this.threats = new Map();
@@ -51,7 +64,7 @@ class Store {
   // Same result as reload() for the filter lists, in small steps: DNS answers keep flowing because
   // this shares the process with the DNS service. The old sets stay in use until the swap at the end.
   async reloadLists() {
-    const generation = this.generation = (this.generation || 0) + 1;
+    const generation = this.generation = (this.generation || 0) + 1; this.listCounts = null;
     const pause = () => new Promise(resolve => setImmediate(resolve));
     const stale = () => generation !== this.generation; // A newer reload has fresher data.
     const filtered = new Set(); const threats = new Map(); let n = 0;
@@ -88,47 +101,91 @@ class Store {
   addRule(kind, input) {
     if (!['white','black'].includes(kind)) throw new Error('Ungültige Liste.');
     const domain = normalizeDomain(input);
-    this.db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?)').run(domain, kind); this.reload(); return domain;
+    this.db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?)').run(domain, kind); this.reloadRules(); return domain;
   }
-  removeRule(kind, domain) { this.db.prepare('DELETE FROM rules WHERE domain=? AND kind=?').run(domain,kind); this.reload(); }
-  lists() { return this.db.prepare('SELECT lists.*, (SELECT COUNT(*) FROM list_domains WHERE list_id=lists.id) AS count FROM lists ORDER BY preset DESC,name').all(); }
+  removeRule(kind, domain) { this.db.prepare('DELETE FROM rules WHERE domain=? AND kind=?').run(domain,kind); this.reloadRules(); }
+  // Counting 300,000+ list rows is the expensive part of every dashboard refresh, so the counts
+  // are kept until a list's domains change (writeList, importList, reload, reloadLists).
+  lists() {
+    this.listCounts ??= new Map(this.db.prepare('SELECT list_id, COUNT(*) n FROM list_domains GROUP BY list_id').all().map(r => [r.list_id, r.n]));
+    return this.db.prepare('SELECT * FROM lists ORDER BY preset DESC,name').all().map(l => ({ ...l, count: this.listCounts.get(l.id) || 0 }));
+  }
   // Writes only what changed, which keeps the transaction short. Returns whether anything changed.
   // stats may be the old skipped-count or {skipped, total, used}.
   writeList(id, domains, skipped = 0) {
     const stats = skipped && typeof skipped === 'object' ? skipped : { skipped: skipped || 0, total: 0, used: 0 };
-    return this.transaction(() => {
-      if (!this.db.prepare('SELECT id FROM lists WHERE id=?').get(id)) throw new Error('Liste wurde entfernt.');
-      const wanted = new Set(domains);
-      const remove = this.db.prepare('DELETE FROM list_domains WHERE list_id=? AND domain=?');
-      const insert = this.db.prepare('INSERT OR IGNORE INTO list_domains VALUES(?,?)');
-      const present = new Set(); let changed = false;
-      for (const { domain } of this.db.prepare('SELECT domain FROM list_domains WHERE list_id=?').all(id)) {
-        present.add(domain);
-        if (!wanted.has(domain)) { remove.run(id, domain); changed = true; }
-      }
-      for (const d of wanted) if (!present.has(d)) { insert.run(id, d); changed = true; }
-      this.db.prepare('UPDATE lists SET updated=?,skipped=?,rules=?,used=?,error=NULL WHERE id=?').run(Date.now(), stats.skipped || 0, stats.total || 0, stats.used || 0, id);
-      return changed;
+    this.flush(); this.listCounts = null;
+    return applyList(this.db, id, domains, stats);
+  }
+  // Downloaded list text → database. With a database file this runs in a worker thread, so
+  // parsing and comparing a list of 100,000+ domains does not hold up DNS answers.
+  async importList(id, data, { guarded = false, count = 0 } = {}) {
+    if (!this.file || this.file === ':memory:') {
+      const { domains, stats } = prepareList(Buffer.from(data).toString('utf8'), { guarded, count });
+      return this.writeList(id, domains, stats);
+    }
+    this.flush();
+    const script = path.join(__dirname, 'list-worker.js').replace('app.asar', 'app.asar.unpacked');
+    const result = await new Promise((resolve, reject) => {
+      const worker = new Worker(script, { workerData: { file: this.file, id, data, guarded, count } });
+      let answer = null;
+      worker.once('message', m => { answer = m; });
+      worker.once('error', reject);
+      worker.once('exit', code => answer ? resolve(answer) : reject(new Error(`Listen-Update abgebrochen (Code ${code}).`)));
     });
+    this.listCounts = null;
+    if (result.error) throw new Error(result.error);
+    return result.changed;
   }
   replaceList(id, domains, skipped) { this.writeList(id, domains, skipped); this.reload(); }
-  log(entry) {
+  // Writes one query entry right away (tests, review data). The DNS service uses enqueue().
+  log(entry) { this.transaction(() => this.write(entry)); return entry; }
+  write(entry) {
     const now = entry.time || Date.now(); const hour = Math.floor(now / 3600000) * 3600000;
     const d = new Date(now); const day = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-    this.transaction(() => {
-      const row = this.db.prepare('INSERT INTO queries(time,domain,type,status,reason,ms) VALUES(?,?,?,?,?,?)').run(now,entry.domain,entry.type,entry.status,entry.reason || '', entry.ms || 0);
-      entry.id = Number(row.lastInsertRowid); entry.time = now;
-      this.db.prepare('INSERT INTO hours VALUES(?,?,?,?) ON CONFLICT(time) DO UPDATE SET total=total+excluded.total,blocked=blocked+excluded.blocked,errors=errors+excluded.errors').run(hour,1,Number(entry.status === 'blocked'),Number(entry.status === 'error'));
-      if (entry.status === 'blocked') this.db.prepare('INSERT INTO top_domains VALUES(?,?,1) ON CONFLICT(day,domain) DO UPDATE SET count=count+1').run(day,entry.domain);
-    });
+    const s = this.logStatements ??= {
+      query: this.db.prepare('INSERT INTO queries(time,domain,type,status,reason,ms) VALUES(?,?,?,?,?,?)'),
+      hour: this.db.prepare('INSERT INTO hours VALUES(?,?,?,?) ON CONFLICT(time) DO UPDATE SET total=total+excluded.total,blocked=blocked+excluded.blocked,errors=errors+excluded.errors'),
+      top: this.db.prepare('INSERT INTO top_domains VALUES(?,?,1) ON CONFLICT(day,domain) DO UPDATE SET count=count+1')
+    };
+    const row = s.query.run(now,entry.domain,entry.type,entry.status,entry.reason || '', entry.ms || 0);
+    entry.id = Number(row.lastInsertRowid); entry.time = now;
+    s.hour.run(hour,1,Number(entry.status === 'blocked'),Number(entry.status === 'error'));
+    if (entry.status === 'blocked') s.top.run(day,entry.domain);
+  }
+  // DNS answers must not wait for the disk: entries are collected and written together
+  // a moment later in one transaction. Readers flush first, so they always see everything.
+  enqueue(entry) {
+    entry.time ||= Date.now();
+    (this.pending ??= []).push(entry);
+    // Never written inline: the caller is about to send a DNS answer. Large batches go out right after it.
+    const run = () => { this.flushTimer = null; try { this.flush(); } catch (e) { this.onFlushError?.(e); } };
+    if (this.pending.length >= 200 && !this.flushSoon) { this.flushSoon = true; setImmediate(() => { this.flushSoon = false; run(); }); }
+    else if (!this.flushTimer) { this.flushTimer = setTimeout(run, 250); this.flushTimer.unref?.(); }
     return entry;
   }
+  flush() {
+    clearTimeout(this.flushTimer); this.flushTimer = null;
+    const batch = this.pending; if (!batch?.length) return;
+    this.pending = [];
+    // Never wait for the lock here (a list update may hold it briefly): this runs on the DNS
+    // thread. If the database is busy, the entries simply go out with the next attempt.
+    this.db.exec('PRAGMA busy_timeout=0');
+    try { this.transaction(() => { for (const entry of batch) this.write(entry); }); }
+    catch (e) {
+      if (!/locked|busy/i.test(e.message)) throw e;
+      this.pending = batch.concat(this.pending);
+      if (!this.flushTimer) { this.flushTimer = setTimeout(() => { this.flushTimer = null; try { this.flush(); } catch (err) { this.onFlushError?.(err); } }, 100); this.flushTimer.unref?.(); }
+    }
+    finally { this.db.exec('PRAGMA busy_timeout=3000'); }
+  }
   queries({search = '', status = 'all', before = null} = {}) {
+    this.flush();
     const term = String(search).slice(0,253).replace(/[!%_]/g,'!$&');
     return this.db.prepare(`SELECT * FROM queries WHERE domain LIKE ? ESCAPE '!' AND (?='all' OR status=?) AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 200`).all(`%${term}%`,status,status,before,before);
   }
   stats(days = 1) {
-    days = [1,7,30].includes(days) ? days : 1;
+    days = [1,7,30].includes(days) ? days : 1; this.flush();
     const start = new Date(); start.setHours(0,0,0,0); start.setDate(start.getDate()-days+1);
     const from = start.getTime();
     const totals = this.db.prepare('SELECT COALESCE(SUM(total),0) total,COALESCE(SUM(blocked),0) blocked,COALESCE(SUM(errors),0) errors FROM hours WHERE time>=?').get(from);
@@ -142,10 +199,16 @@ class Store {
   exportQueries({ search = '', status = 'all' } = {}) {
     const term = String(search).slice(0, 253).replace(/[!%_]/g, '!$&');
     if (!['all', 'allowed', 'blocked', 'error'].includes(status)) throw new Error('Ungültiger Status.');
-    return this.db.prepare(`SELECT time,domain,type,status,reason,ms FROM queries WHERE domain LIKE ? ESCAPE '!' AND (?='all' OR status=?) ORDER BY id DESC LIMIT 10000`).all(`%${term}%`, status, status);
+    this.flush();
+    return this.db.prepare(`SELECT time,domain,type,status,reason,ms FROM queries WHERE domain LIKE ? ESCAPE '!' AND (?='all' OR status=?) ORDER BY id DESC LIMIT ?`).all(`%${term}%`, status, status, Store.KEEP_MAX);
   }
   prune() {
-    this.db.prepare('DELETE FROM queries WHERE time<? OR id < (SELECT COALESCE(MAX(id),0)-10000 FROM queries)').run(Date.now()-7*86400000);
+    // Everything for 7 days at most. Allowed queries: the latest KEEP_ALL entries (about a day of
+    // heavy use). Blocked and failed ones, which are what people look up later, stay the full
+    // 7 days, with KEEP_MAX as an upper bound for the whole table.
+    this.db.prepare('DELETE FROM queries WHERE time<?').run(Date.now()-7*86400000);
+    this.db.prepare("DELETE FROM queries WHERE status='allowed' AND id < (SELECT COALESCE(MAX(id),0)-? FROM queries)").run(Store.KEEP_ALL);
+    this.db.prepare('DELETE FROM queries WHERE id < (SELECT COALESCE(MAX(id),0)-? FROM queries)').run(Store.KEEP_MAX);
     this.db.prepare('DELETE FROM hours WHERE time<?').run(Date.now()-90*86400000);
     const limit = new Date(Date.now()-90*86400000).toISOString().slice(0,10);
     this.db.prepare('DELETE FROM top_domains WHERE day<?').run(limit);
@@ -158,7 +221,7 @@ class Store {
       threats: this.threats.size, rules: this.white.size + this.black.size
     };
   }
-  close() { this.db.close(); }
+  close() { try { this.flush(); } finally { this.db.close(); } }
   exportRules() {
     return {
       leise: 1, kind: 'rules', exported: new Date().toISOString(),
@@ -189,8 +252,10 @@ class Store {
       if (['cloudflare', 'google', 'quad9'].includes(data.upstream)) this.set('upstream', data.upstream);
       if (typeof data.autoUpdate === 'boolean') this.set('autoUpdate', data.autoUpdate);
     });
-    this.reload();
+    this.reloadRules();
     return { white: white.length, black: black.length, mode };
   }
 }
+Store.KEEP_ALL = 150000;
+Store.KEEP_MAX = 500000;
 module.exports = { Store, THREATS };

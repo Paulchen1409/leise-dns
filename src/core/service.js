@@ -21,6 +21,7 @@ class Service extends EventEmitter {
     this.proxy.splitDns=()=>this.dns.last?.splitDns || [];
     this.proxy.on('query',entry=>this.emit('query',entry));
     this.proxy.on('fault',e=>{this.error=e.message;this.changed();});
+    this.store.onFlushError=e=>this.proxy.emit('fault',e);
     this.filters=new Filters(this.store,()=>this.changed());
   }
   changed() {this.emit('changed',this.status());}
@@ -32,7 +33,7 @@ class Service extends EventEmitter {
       blockPage:this.blockPage?.status() || null,
       cache:{entries:this.proxy.cache.size,hits:this.proxy.cache.hits,misses:this.proxy.cache.misses,maxTtl:this.proxy.cache.maxTtl,maxEntries:this.proxy.cache.maxEntries},
       memory:this.store.memory(),
-      version:APP_VERSION,update:this.updateInfo || null,
+      version:APP_VERSION,update:this.updateInfo || null,lang:this.store.get('lang','de')==='en'?'en':'de',
       approval:{remember:this.store.get('rememberApproval',true),task:this.dns.task?.state || 'unknown',error:this.dns.task?.error || ''},upstream:this.store.get('upstream','cloudflare'),port:this.proxy.port};
   }
   async start({download=true}={}) {
@@ -89,8 +90,8 @@ class Service extends EventEmitter {
       case 'rule:add': {const domain=this.store.addRule(args.kind,args.domain);this.changed();return domain;}
       case 'rule:remove':this.store.removeRule(args.kind,args.domain);this.changed();return;
       case 'list:add':this.filters.add(args.name,args.url);return;
-      case 'list:toggle':this.filters.toggle(args.id,args.enabled);return;
-      case 'list:remove':this.filters.remove(args.id);return;
+      case 'list:toggle':await this.filters.toggle(args.id,args.enabled);return;
+      case 'list:remove':await this.filters.remove(args.id);return;
       case 'list:update':return this.filters.update(args.id);
       case 'list:updateAll':return this.filters.updateAll();
       case 'autoupdate:set':

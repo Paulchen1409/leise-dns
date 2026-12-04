@@ -45,7 +45,8 @@ function render(s) {
 
 async function update() {
   try {
-    status = (await window.leise.call('snapshot')).status;
+    // Only the protection status: answered by the app from the last known state, no database work.
+    status = await window.leise.call('status');
     // Fallback if the storage event from the dashboard did not arrive.
     if (document.documentElement.lang !== window.LeiseI18n.lang()) { window.LeiseI18n.apply(); document.title = tr('popup.title'); lastIcon = ''; }
     render(status);
@@ -75,7 +76,10 @@ $('#popup-toggle').addEventListener('click', () => mode(status?.active ? 'off' :
 document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => mode(b.dataset.mode)));
 $('#open').addEventListener('click', () => window.leise.call('window:open'));
 $('#quit').addEventListener('click', () => window.leise.call('app:quit'));
-window.leise.onChange(update);
+// Hidden in the tray most of the time: catch up when it is opened instead of on every change.
+let stale = false;
+window.leise.onChange(() => { if (document.hidden) stale = true; else update(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && stale) { stale = false; update(); } });
 setInterval(() => { if (status?.mode.kind === 'timed') render(status); }, 15000);
 update();
 // The window follows the content height, so errors never get cut off.

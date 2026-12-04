@@ -16,41 +16,7 @@ function captureWindow(win,file) {
   return new Promise(r=>require('node:child_process').execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,timeout:20000},e=>r(e?e.message:'ok')));
 }
 
-const ALLOWED=['www.wikipedia.org','api.github.com','fonts.gstatic.com','outlook.office365.com','www.heise.de','login.microsoftonline.com','cdn.jsdelivr.net','www.tagesschau.de','weather.example.org','updates.example.com'];
-const BLOCKED=['pagead2.googlesyndication.com','googleads.g.doubleclick.net','www.google-analytics.com','connect.facebook.net','bat.bing.com','sb.scorecardresearch.com','app-measurement.com','ads.linkedin.com','telemetry.example.net','tracker.example.com'];
-const FAILED=['printer.fritz.box','intranet.corp.example'];
-
-// Synthetic traffic for the review screenshots, written only to the test database.
-function seed(service) {
-  const {store,filters}=service;
-  const now=Date.now();let n=0;
-  const start=new Date();start.setHours(0,0,0,0);start.setDate(start.getDate()-6);
-  for(let t=start.getTime();t<now;t+=3600000) {
-    // PC off: one whole day and every night, so the screenshots show gaps in the chart.
-    const age=Math.floor((now-t)/86400000);
-    if(age===3 || new Date(t).getHours()<7)continue;
-    const hour=new Date(t).getHours();const today=t>=now-(new Date().getHours()+1)*3600000;
-    const load=Math.round((hour>=8 && hour<=23?1:0.25)*(today?34:12)*(0.6+((hour*7919+t/3600000)%10)/12));
-    for(let i=0;i<load;i++) {
-      const r=(n++*2654435761>>>0)%100;
-      const status=r<27?'blocked':r<29?'error':'allowed';
-      const list=status==='blocked'?BLOCKED:status==='error'?FAILED:ALLOWED;
-      const domain=list[(n*31+(status==='blocked'?Math.floor(r/3):r))%list.length];
-      store.log({time:Math.min(now-1000,t+Math.floor(i*3600000/Math.max(load,1))),domain,type:i%4?'A':'AAAA',status,reason:status==='blocked'?(i%9?'Filterliste':'Eigene Sperrliste'):status==='error'?'Zeitüberschreitung':'',ms:12+i%40});
-    }
-  }
-  store.replaceList('stevenblack',Array.from({length:1840},(_,i)=>`ads${i}.review.invalid`),37);
-  store.replaceList('easyprivacy',Array.from({length:620},(_,i)=>`track${i}.review.invalid`),4211);
-  store.db.prepare('UPDATE lists SET error=? WHERE id=?').run('Download fehlgeschlagen (HTTP 503). Die bisherige Liste bleibt erhalten.','easylist');
-  filters.add('Eigene Testliste','https://example.com/review-domains.txt');
-  // Isolated sample threats (reserved .example names) for the block page review.
-  store.replaceList('phishingarmy',['konto-sicherheit-login.example','paket-zustellung-info.example'],0);
-  store.replaceList('urlhaus',['gratis-update-download.example'],0);
-  ['konto-sicherheit-login.example','gratis-update-download.example','paket-zustellung-info.example'].forEach((domain,i)=>
-    store.log({time:now-(i+1)*240000,domain,type:'A',status:'blocked',reason:store.reason(domain),ms:2}));
-  for(const d of ['wikipedia.org','heise.de','login.microsoftonline.com'])store.addRule('white',d);
-  for(const d of ['telemetry.example.net','tracker.example.com'])store.addRule('black',d);
-}
+const {BLOCKED}=require('./smoke-data');
 
 const STATES=(()=>{
   const base={mode:{kind:'active'},dns:{configured:false,partial:false,adapters:[]},running:true,busy:false,error:'',helper:false,active:false,domainCount:2460,upstream:'cloudflare'};
@@ -81,7 +47,7 @@ const AUDIT=`(()=>{const d=document.documentElement,issues=[];
 
 async function checkBlockPage(service) {
   const packet=require('dns-packet');const dgram=require('node:dgram');const http=require('node:http');
-  const status=service.blockPage?.status();
+  const status=(await service.call('blockpage:info')).status;
   const dns=await new Promise(resolve=>{const s=dgram.createSocket('udp4');let timer;const done=v=>{if(!timer)return;clearTimeout(timer);timer=null;s.close();resolve(v);};
     s.on('message',m=>done(packet.decode(m).answers.find(a=>a.type==='A')?.data || 'NXDOMAIN'));timer=setTimeout(()=>done('timeout'),3000);
     s.send(packet.encode({type:'query',id:9,flags:packet.RECURSION_DESIRED,questions:[{name:'konto-sicherheit-login.example',type:'A'}]}),15353,'127.0.0.1');});
@@ -131,7 +97,7 @@ async function run({main,popup,service,root}) {
   if(!/^true\/false:Aus\..*\/true$/.test(ui.approval))throw new Error('Freigabe-Schalter fehlgeschlagen: '+ui.approval);
 
   // 3. Isolated review data
-  seed(service);service.changed();await wait(1800);
+  await service.call('smoke:seed');await wait(1800);
   const audits={};
   const pages=['dashboard','queries','filters','white','black','settings'];
   for(const [w,h] of [[1280,900],[1440,900],[880,650]]) {
@@ -159,6 +125,9 @@ async function run({main,popup,service,root}) {
   }
   viewer.destroy();
   await size(1280,900);await go('settings');await js(`document.querySelector('#blockpage-https-toggle').closest('article').scrollIntoView({block:'center'})`);await wait(400);await shot('settings-blockpage');
+  await js(`document.querySelector('#diagnostics').scrollIntoView({block:'center'})`);await wait(400);await shot('settings-diagnostics');
+  const diagnostics=await js(`document.querySelector('#diag-status-text').textContent`);
+  if(!/Fehler|Einträge/.test(diagnostics))throw new Error('Diagnose nicht geladen: '+diagnostics);
   await go('queries');await shot('queries-threats');
 
   // 4. Log while reading: new rows must not move the visible rows
@@ -166,7 +135,7 @@ async function run({main,popup,service,root}) {
   const anchoring=await js(`(async()=>{window.scrollTo(0,420);await new Promise(r=>setTimeout(r,200));
     const probe=[...document.querySelectorAll('#query-table tbody tr')].find(r=>r.getBoundingClientRect().top>300);const before=probe.getBoundingClientRect().top;
     window.__probe=probe;return before;})()`);
-  for(let i=0;i<6;i++)service.proxy.emit('query',service.store.log({domain:BLOCKED[i],type:'A',status:'blocked',reason:'Filterliste',ms:3}));
+  await service.call('smoke:log',BLOCKED.slice(0,6));
   await wait(900);
   const after=await js(`window.__probe.getBoundingClientRect().top`);
   await shot('queries-reading-new-entries');
@@ -226,7 +195,7 @@ async function run({main,popup,service,root}) {
   await js(`document.querySelector('[data-lang="en"]').click()`);await wait(400);
   const pageEn=await new Promise((resolve,reject)=>http.get('http://127.53.0.1:15380/__leise/vorschau?kategorie=phishing',res=>{let b='';res.setEncoding('utf8');res.on('data',c=>b+=c);res.on('end',()=>resolve(b));}).on('error',reject));
   if(!/This site was blocked/.test(pageEn))english.blockpage=['Block page is not English'];
-  english.tray=service.store.get('lang','de')==='en'?[]:['Tray language not stored'];
+  english.tray=(await service.call('smoke:lang'))==='en'?[]:['Tray language not stored'];
   await js(`document.querySelector('[data-lang="de"]').click()`);await wait(600);
   const germanAgain=await js(`document.querySelector('#page-title').textContent`);
   const untranslated=Object.entries(english).filter(([,v])=>v.length);

@@ -6,6 +6,11 @@ const packet = require('dns-packet');
 const { matches } = require('./domains');
 const { DnsCache } = require('./dns-cache');
 const UPSTREAMS = { cloudflare: '1.1.1.1', google: '8.8.8.8', quad9: '9.9.9.9' };
+// Firefox asks for this "canary" domain before it turns on DNS over HTTPS by itself. Without an
+// answer it stays on the system DNS, so its queries keep going through the filter. A manual DoH
+// setting in Firefox ("Increased"/"Max" protection) ignores the canary.
+const DOH_CANARY = 'use-application-dns.net';
+const DOH_REASON = 'Automatisches verschlüsseltes DNS (Firefox) abgeschaltet';
 
 function reply(query, rcode) {
   return packet.encode({type:'response',id:query.id,flags:(query.flags & packet.RECURSION_DESIRED) | packet.RECURSION_AVAILABLE | rcode,questions:query.questions,answers:[]});
@@ -65,10 +70,11 @@ class DnsProxy extends EventEmitter {
     this.inflight++;
     const q=query.questions[0]; const domain=q.name.toLowerCase().replace(/\.$/,'');let status='allowed',reason='Erlaubt';
     try {
-      let result; const block=this.active() ? this.store.reason(domain) : null;
+      let result; const canary=this.active() && (domain===DOH_CANARY || domain.endsWith('.'+DOH_CANARY)) && !matches(this.store.white,domain);
+      const block=canary ? DOH_REASON : this.active() ? this.store.reason(domain) : null;
       if(block) {
         status='blocked';reason=block;
-        const page=this.store.threat?.(domain) ? this.blockPage() : null;
+        const page=!canary && this.store.threat?.(domain) ? this.blockPage() : null;
         result=page?blockPageReply(query,page):reply(query,3);
       }
       else {
@@ -97,7 +103,8 @@ class DnsProxy extends EventEmitter {
     } catch(e) {status='error';reason=e.message;return reply(query,2);}
     finally {
       this.inflight--;
-      try {const entry=this.store.log({domain,type:q.type,status,reason,ms:Date.now()-started});this.emit('query',entry);}catch(e){this.emit('fault',e);}
+      // Queued, not written here: the answer goes out without waiting for the database.
+      try {const entry=this.store.enqueue({domain,type:q.type,status,reason,ms:Date.now()-started});this.emit('query',entry);}catch(e){this.emit('fault',e);}
     }
   }
   async start() {
@@ -138,4 +145,4 @@ class DnsProxy extends EventEmitter {
     if (packet.decode(data).rcode !== 'NOERROR') throw new Error('Der Verbindungstest ist fehlgeschlagen. Bitte einen anderen DNS-Anbieter wählen.');
   }
 }
-module.exports={DnsProxy,UPSTREAMS,forward,DnsCache};
+module.exports={DnsProxy,UPSTREAMS,forward,DnsCache,DOH_CANARY,DOH_REASON};

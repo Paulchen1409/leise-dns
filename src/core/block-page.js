@@ -177,7 +177,8 @@ class BlockPage {
   async loadCa() {
     if(!this.file || !fs.existsSync(this.file) || !this.unprotect)return;
     const saved=JSON.parse(fs.readFileSync(this.file,'utf8'));
-    this.ca=LocalCA.load({cert:saved.cert,key:this.unprotect(Buffer.from(saved.key,'base64'))});
+    // protect/unprotect may be asynchronous: the DNS service process asks the app for Windows DPAPI.
+    this.ca=LocalCA.load({cert:saved.cert,key:await this.unprotect(Buffer.from(saved.key,'base64'))});
     this.installed=await this.certStore.has(this.ca.thumbprint);
     if(this.installed && this.ca.expires>Date.now())await this.startTls();
     else if(!this.installed)this.httpsError='Das Zertifikat ist nicht mehr installiert. Schalte die Option aus und wieder ein.';
@@ -220,7 +221,7 @@ class BlockPage {
       finally{fs.rmSync(cer,{force:true});}
       if(!(await this.certStore.has(ca.thumbprint)))throw new Error('Das Zertifikat wurde nicht installiert. Die Windows-Abfrage wurde vermutlich abgebrochen.');
       const saved=ca.export();
-      fs.writeFileSync(this.file,JSON.stringify({cert:saved.cert,key:this.protect(saved.key).toString('base64')}));
+      fs.writeFileSync(this.file,JSON.stringify({cert:saved.cert,key:Buffer.from(await this.protect(saved.key)).toString('base64')}));
       this.ca=ca;this.installed=true;this.contexts.clear();
       await this.startTls();
     } catch(e) {this.httpsError=e.message;throw e;}
