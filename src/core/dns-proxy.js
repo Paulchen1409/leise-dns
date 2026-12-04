@@ -5,6 +5,7 @@ const { EventEmitter } = require('node:events');
 const packet = require('dns-packet');
 const { matches } = require('./domains');
 const { DnsCache } = require('./dns-cache');
+const { DohClient } = require('./doh');
 const UPSTREAMS = { cloudflare: '1.1.1.1', google: '8.8.8.8', quad9: '9.9.9.9' };
 // Firefox asks for this "canary" domain before it turns on DNS over HTTPS by itself. Without an
 // answer it stays on the system DNS, so its queries keep going through the filter. A manual DoH
@@ -54,13 +55,46 @@ class DnsProxy extends EventEmitter {
     this.cache=new DnsCache(cache);
     this.active=()=>true;this.blockPage=()=>null;this.upstream=()=>UPSTREAMS[this.store.get('upstream','cloudflare')] || UPSTREAMS.cloudflare;
     this.splitDns=()=>[];
+    // DNS over HTTPS to the provider: off unless the service turns it on (see Service).
+    this.encrypted=()=>false;this.dohProvider=()=>null;
+    this.doh={clients:new Map(),state:'unknown',error:'',pausedUntil:0};
   }
   // VPN split DNS: names under a VPN adapter's DNS suffix go to that VPN's own DNS server,
   // everything else to the chosen provider. The longest matching suffix wins.
-  serverFor(domain) {
+  serverFor(domain) {return this.routeFor(domain).server;}
+  routeFor(domain) {
     const route=this.splitDns().filter(r=>domain===r.suffix || domain.endsWith('.'+r.suffix)).sort((a,b)=>b.suffix.length-a.suffix.length)[0];
-    return route?.servers[0] || this.upstream();
+    return route?.servers[0] ? {server:route.servers[0],vpn:true} : {server:this.upstream(),vpn:false};
   }
+  dohState(state,error='') {
+    if(this.doh.state===state && this.doh.error===error)return;
+    this.doh.state=state;this.doh.error=error;this.emit('doh',{state,error});
+  }
+  // Encrypted when possible. If HTTPS to the provider fails (blocked port, captive portal),
+  // the query goes out unencrypted instead, so the internet keeps working; HTTPS is retried
+  // after 30 seconds rather than making every query wait for it to fail again.
+  async upstreamAnswer(raw,{server,vpn},tcp) {
+    const provider=!vpn && this.encrypted() ? this.dohProvider() : null;
+    if(provider && Date.now()>=this.doh.pausedUntil) {
+      const id=`${provider.host}|${provider.address}|${provider.port || 443}`;
+      let client=this.doh.clients.get(id);
+      if(!client)this.doh.clients.set(id,client=new DohClient(provider));
+      try {const result=await client.query(raw);this.dohState('ok');return result;}
+      catch(e) {this.doh.pausedUntil=Date.now()+30000;this.dohState('fallback',e.message);}
+    } else if(!provider) this.dohState(vpn && this.encrypted() ? this.doh.state : 'off');
+    let result=await forward(raw,server,tcp,this.upstreamPort,this.timeout);
+    if(packet.decode(result).flag_tc && !tcp) result=await forward(raw,server,true,this.upstreamPort,this.timeout);
+    return result;
+  }
+  // Opens the encrypted connection ahead of time, so the first real query does not wait for TLS.
+  warmDoh() {
+    const provider=this.encrypted() ? this.dohProvider() : null;if(!provider)return;
+    const id=`${provider.host}|${provider.address}|${provider.port || 443}`;
+    let client=this.doh.clients.get(id);
+    if(!client)this.doh.clients.set(id,client=new DohClient(provider));
+    try{client.connection();}catch{/* the first query reports it */}
+  }
+  closeDoh() {for(const c of this.doh.clients.values())c.close();this.doh.clients.clear();this.doh.pausedUntil=0;}
   async handle(raw,tcp=false) {
     let query; const started=Date.now();
     try {query=packet.decode(raw);}catch{return null;}
@@ -78,7 +112,7 @@ class DnsProxy extends EventEmitter {
         result=page?blockPageReply(query,page):reply(query,3);
       }
       else {
-        const server=this.serverFor(domain);
+        const route=this.routeFor(domain);const server=route.server;
         // Rule changes (generation), pausing and the EDNS/DNSSEC shape of the query all change
         // what a correct answer looks like, so they are part of the key: a stale entry just ages out.
         const opt=query.additionals.find(a=>a.type==='OPT');
@@ -87,9 +121,8 @@ class DnsProxy extends EventEmitter {
         const hit=this.cache.get(key);
         if(hit) result=this.cache.withId(hit,query.id);
         else {
-          result=await forward(raw,server,tcp,this.upstreamPort,this.timeout);
-          let response=packet.decode(result);
-          if(response.flag_tc && !tcp) { result=await forward(raw,server,true,this.upstreamPort,this.timeout);response=packet.decode(result); }
+          result=await this.upstreamAnswer(raw,route,tcp);
+          const response=packet.decode(result);
           if(this.active() && !matches(this.store.white,domain) && response.answers.some(a=>a.type==='CNAME' && this.store.reason(a.data))) {
             status='blocked';reason='Weiterleitung auf gesperrte Domain';result=reply(query,3);
           } else if (['SERVFAIL','REFUSED'].includes(response.rcode)) {status='error';reason='DNS-Anbieter: '+response.rcode;}
@@ -135,7 +168,7 @@ class DnsProxy extends EventEmitter {
     } catch(e) {await this.stop();throw new Error(`DNS-Dienst konnte Port ${this.port} nicht öffnen (${e.code || e.message}). Läuft bereits ein anderer DNS-Dienst?`);}
   }
   async stop() {
-    this.running=false;for(const c of this.connections)c.destroy();
+    this.running=false;for(const c of this.connections)c.destroy();this.closeDoh();
     await Promise.all(this.servers.splice(0).map(({server})=>new Promise(resolve=>{try{server.close(()=>resolve());}catch{resolve();}})));
     while(this.inflight) await new Promise(r=>setTimeout(r,20));
   }

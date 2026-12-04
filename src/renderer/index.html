@@ -39,7 +39,7 @@
         <div class="local-title"><i data-icon="computer"></i><span data-i18n="local.title">Nur auf diesem PC</span></div>
         <p data-i18n="local.text">Router und Heimnetz bleiben unverändert. Regeln und Statistiken bleiben auf diesem Gerät.</p>
       </div>
-      <p class="version" id="app-version">Leise DNS · Version 0.8.0</p>
+      <p class="version" id="app-version">Leise DNS · Version 0.9.0</p>
     </div>
   </aside>
 
@@ -333,7 +333,8 @@
           <pre class="update-notes" id="update-notes" hidden></pre>
           <div class="button-row">
             <button id="check-update" class="btn" type="button"><i data-icon="refresh"></i><span data-i18n="ver.check">Nach Updates suchen</span></button>
-            <button id="open-update" class="btn btn-accent" type="button" hidden data-i18n="ver.open">Release-Seite öffnen</button>
+            <button id="install-update" class="btn btn-accent" type="button" hidden><i data-icon="refresh"></i><span data-i18n="ver.install">Jetzt aktualisieren</span></button>
+            <button id="open-update" class="btn" type="button" hidden data-i18n="ver.open">Release-Seite öffnen</button>
           </div>
           <p class="help" data-i18n="ver.help">Filterlisten erneuern sich von selbst. Die App fragt höchstens einmal am Tag bei GitHub, ob es eine neuere Version gibt, und zeigt die Änderungsnotizen. Installiert wird nichts von allein.</p>
         </article>
@@ -366,8 +367,16 @@
         <article class="content panel form-panel">
           <header class="form-head">
             <h2 class="panel-title" data-i18n="up.title">DNS-Anbieter</h2>
-            <p class="panel-sub" data-i18n="up.sub">Erlaubte Anfragen werden an diesen Anbieter weitergeleitet – über normales DNS per UDP/TCP.</p>
+            <p class="panel-sub" data-i18n="up.sub">Erlaubte Anfragen werden an diesen Anbieter weitergeleitet.</p>
           </header>
+          <div class="setting-row">
+            <div>
+              <h3 id="encryption-label" data-i18n="enc.title">Verschlüsselt weiterleiten</h3>
+              <p data-i18n="enc.text">Erlaubte Anfragen gehen per DNS über HTTPS an den Anbieter. Dein Internetanbieter und andere im Netzwerk sehen dann nicht, welche Seiten du aufrufst. Ist HTTPS gerade blockiert, leitet Leise DNS vorübergehend unverschlüsselt weiter, damit das Internet nicht ausfällt. Namen eines VPN gehen wie bisher direkt an dessen DNS-Server.</p>
+              <p class="approval-status status-text tone-neutral" id="encryption-status"><span class="dot"></span><span id="encryption-status-text" data-i18n="checking">Wird geprüft …</span></p>
+            </div>
+            <button class="switch switch-md" id="encryption-toggle" role="switch" aria-checked="true" aria-labelledby="encryption-label" aria-describedby="encryption-status-text"><span class="switch-track-fill"></span><span class="switch-knob"><span class="spinner"></span></span></button>
+          </div>
           <p class="help" id="cache-note" data-i18n="up.cache">Erlaubte Antworten bleiben höchstens 60 Sekunden im Speicher. Kürzere TTLs bleiben kürzer. Sperren und Fehler werden nicht gespeichert.</p>
           <div class="choice-list" id="upstream" role="group" aria-label="DNS-Anbieter auswählen" data-i18n-aria="up.aria">
             <button data-upstream="cloudflare" aria-pressed="false"><i data-icon="globe"></i><span class="choice-text"><span class="choice-title">Cloudflare</span><span class="choice-sub">1.1.1.1</span></span><i data-icon="check" class="choice-check"></i></button>

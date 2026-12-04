@@ -3,6 +3,7 @@ const path=require('node:path');
 const fs=require('node:fs');
 const {Store}=require('./store');
 const {DnsProxy,UPSTREAMS}=require('./dns-proxy');
+const {PROVIDERS}=require('./doh');
 const {Filters}=require('./filters');
 const {BlockPage}=require('./block-page');
 const {WindowsDns}=require('../platform/windows-dns');
@@ -20,6 +21,10 @@ class Service extends EventEmitter {
     this.proxy.blockPage=()=>this.blockPage?.available() || null;
     this.proxy.splitDns=()=>this.dns.last?.splitDns || [];
     this.proxy.on('query',entry=>this.emit('query',entry));
+    // Encrypted forwarding (DNS over HTTPS) is on unless turned off in the settings.
+    this.proxy.encrypted=()=>this.store.get('encryption',true);
+    this.proxy.dohProvider=()=>PROVIDERS[this.store.get('upstream','cloudflare')] || PROVIDERS.cloudflare;
+    this.proxy.on('doh',()=>this.changed());
     this.proxy.on('fault',e=>{this.error=e.message;this.changed();});
     this.store.onFlushError=e=>this.proxy.emit('fault',e);
     this.filters=new Filters(this.store,()=>this.changed());
@@ -34,10 +39,11 @@ class Service extends EventEmitter {
       cache:{entries:this.proxy.cache.size,hits:this.proxy.cache.hits,misses:this.proxy.cache.misses,maxTtl:this.proxy.cache.maxTtl,maxEntries:this.proxy.cache.maxEntries},
       memory:this.store.memory(),
       version:APP_VERSION,update:this.updateInfo || null,lang:this.store.get('lang','de')==='en'?'en':'de',
-      approval:{remember:this.store.get('rememberApproval',true),task:this.dns.task?.state || 'unknown',error:this.dns.task?.error || ''},upstream:this.store.get('upstream','cloudflare'),port:this.proxy.port};
+      approval:{remember:this.store.get('rememberApproval',true),task:this.dns.task?.state || 'unknown',error:this.dns.task?.error || ''},upstream:this.store.get('upstream','cloudflare'),port:this.proxy.port,
+      encryption:{enabled:this.store.get('encryption',true),state:this.proxy.doh.state,error:this.proxy.doh.error}};
   }
   async start({download=true}={}) {
-    try{await this.proxy.start();}catch(e){this.error=e.message;}
+    try{await this.proxy.start();this.proxy.warmDoh();}catch(e){this.error=e.message;}
     try{await this.dns.inspect();}catch(e){this.error=e.message;}
     await this.blockPage?.start();
     this.dns.refreshTask?.().then(()=>this.changed()).catch(()=>{});
@@ -99,7 +105,10 @@ class Service extends EventEmitter {
         this.store.set('autoUpdate',args.enabled);this.changed();
         this.autoUpdate().catch(()=>{});
         return;
-      case 'upstream':if(!Object.hasOwn(UPSTREAMS,args.value))throw new Error('Unbekannter DNS-Anbieter.');this.store.set('upstream',args.value);this.changed();return;
+      case 'upstream':if(!Object.hasOwn(UPSTREAMS,args.value))throw new Error('Unbekannter DNS-Anbieter.');this.store.set('upstream',args.value);this.proxy.closeDoh();this.proxy.doh.state='unknown';this.proxy.warmDoh();this.changed();return;
+      case 'encryption:set':
+        if(typeof args.enabled!=='boolean')throw new Error('Ungültige Einstellung.');
+        this.store.set('encryption',args.enabled);this.proxy.closeDoh();this.proxy.doh.state=args.enabled?'unknown':'off';this.proxy.doh.error='';this.proxy.warmDoh();this.changed();return;
       case 'update:check':return this.checkForUpdate({force:true});
       case 'approval:set': {
         if(typeof args.remember!=='boolean')throw new Error('Ungültige Einstellung.');
@@ -126,7 +135,8 @@ class Service extends EventEmitter {
   }
   async checkForUpdate({force=false}={}) {
     const last=this.store.get('updateCheck',null);
-    if(!force && last && Date.now()-(last.checked||0)<20*3600000 && last.latest){this.updateInfo={...last,current:APP_VERSION,cached:true};return this.updateInfo;}
+    // Results from before 0.9 have no installer data ("download") and are fetched again.
+    if(!force && last && Date.now()-(last.checked||0)<20*3600000 && last.latest && 'download' in last){this.updateInfo={...last,current:APP_VERSION,cached:true};return this.updateInfo;}
     const response=await fetch(RELEASE,{headers:{'User-Agent':'LeiseDNS','Accept':'application/vnd.github+json'},signal:AbortSignal.timeout(15000)});
     if(!response.ok)throw new Error(`Update-Prüfung fehlgeschlagen (HTTP ${response.status}).`);
     const info={...parseRelease(await response.json(),APP_VERSION),checked:Date.now()};

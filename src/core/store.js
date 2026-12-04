@@ -54,32 +54,36 @@ class Store {
   }
   reload() {
     this.reloadRules(); this.listCounts = null;
-    this.filtered = new Set();
-    for (const r of this.db.prepare('SELECT DISTINCT domain FROM list_domains JOIN lists ON lists.id=list_domains.list_id WHERE enabled=1').all()) this.filtered.add(r.domain);
-    this.threats = new Map();
-    for (const r of this.db.prepare("SELECT d.domain, l.category, l.name FROM list_domains d JOIN lists l ON l.id=d.list_id WHERE l.enabled=1 AND l.category IN ('malware','phishing') ORDER BY l.category DESC").all()) {
-      if (!this.threats.has(r.domain)) this.threats.set(r.domain, { category: r.category, list: r.name });
-    }
+    const steps = this.loadLists(); while (!steps.next().done) { /* all at once */ }
   }
-  // Same result as reload() for the filter lists, in small steps: DNS answers keep flowing because
-  // this shares the process with the DNS service. The old sets stay in use until the swap at the end.
+  // Same result as reload() for the filter lists, in small steps: DNS answers keep flowing
+  // meanwhile. The old sets stay in use until the swap at the end.
   async reloadLists() {
     const generation = this.generation = (this.generation || 0) + 1; this.listCounts = null;
     const pause = () => new Promise(resolve => setImmediate(resolve));
-    const stale = () => generation !== this.generation; // A newer reload has fresher data.
-    const filtered = new Set(); const threats = new Map(); let n = 0;
-    for (const r of this.db.prepare('SELECT domain FROM list_domains JOIN lists ON lists.id=list_domains.list_id WHERE enabled=1').iterate()) {
+    const steps = this.loadLists(() => generation === this.generation); // A newer reload has fresher data.
+    while (!steps.next().done) { await pause(); if (generation !== this.generation) return; }
+  }
+  // One pass over the enabled lists, row by row (never all rows as objects at once: that peak
+  // stayed in the process as unused memory). Each domain string is kept once, and all domains of
+  // a list share one frozen info object. A domain on both kinds of list counts as phishing.
+  // Yields every 5000 rows; swaps the new sets in at the end unless current() says otherwise.
+  *loadLists(current = () => true) {
+    const filtered = new Set(); const threats = new Map(); const info = new Map(); let n = 0;
+    const rows = this.db.prepare('SELECT d.domain, l.id, l.category, l.name FROM list_domains d JOIN lists l ON l.id=d.list_id WHERE l.enabled=1').iterate();
+    for (const r of rows) {
       filtered.add(r.domain);
-      if (++n % 5000 === 0) { await pause(); if (stale()) return; }
-    }
-    // Phishing first: a domain on both kinds of list counts as phishing, as in reload().
-    for (const category of ['phishing', 'malware']) {
-      for (const r of this.db.prepare('SELECT d.domain, l.name FROM list_domains d JOIN lists l ON l.id=d.list_id WHERE l.enabled=1 AND l.category=?').iterate(category)) {
-        if (!threats.has(r.domain)) threats.set(r.domain, { category, list: r.name });
-        if (++n % 5000 === 0) { await pause(); if (stale()) return; }
+      if (r.category === 'phishing' || r.category === 'malware') {
+        const known = threats.get(r.domain);
+        if (!known || (known.category === 'malware' && r.category === 'phishing')) {
+          let entry = info.get(r.id);
+          if (!entry) info.set(r.id, entry = Object.freeze({ category: r.category, list: r.name }));
+          threats.set(r.domain, entry);
+        }
       }
+      if (++n % 5000 === 0) yield;
     }
-    if (!stale()) { this.filtered = filtered; this.threats = threats; }
+    if (current()) { this.filtered = filtered; this.threats = threats; }
   }
   // Malware/phishing match for a domain (including subdomains), unless it is allowed.
   threat(domain) {

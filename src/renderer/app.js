@@ -214,6 +214,7 @@ function renderStatus(s) {
   $('#autostart-toggle').setAttribute('aria-checked', String(!!s.autostart));
   $('#autoupdate-toggle').setAttribute('aria-checked', String(!!s.autoUpdate));
   renderApproval(s);
+  renderEncryption(s);
   renderBlockPage(s);
 
   if (changed('adapters', [s.dns.adapters || [], window.LeiseI18n.lang()])) {
@@ -244,12 +245,27 @@ function renderUpdate(s) {
     text.textContent = t('ver.available', { latest: info.latest, current: info.current || s.version });
     if (notes) { notes.hidden = !info.notes; notes.textContent = info.notes || ''; }
     if (open) open.hidden = false;
+    // In-app install only with a checked installer; otherwise the release page is the way.
+    $('#install-update').hidden = !info.download;
   } else {
     status.className = 'approval-status status-text tone-success';
     text.textContent = t('ver.current', { version: info.current || s.version });
     if (notes) notes.hidden = true;
     if (open) open.hidden = true;
+    $('#install-update').hidden = true;
   }
+}
+
+// Encrypted forwarding (DNS over HTTPS): setting plus what actually happened last.
+const PROVIDER_NAMES = { cloudflare: 'Cloudflare', google: 'Google', quad9: 'Quad9' };
+function renderEncryption(s) {
+  const e = s.encryption || { enabled: true, state: 'unknown' };
+  const provider = PROVIDER_NAMES[s.upstream] || 'Cloudflare';
+  $('#encryption-toggle').setAttribute('aria-checked', String(!!e.enabled));
+  const [tone, key] = !e.enabled ? ['neutral', 'enc.off'] : e.state === 'ok' ? ['success', 'enc.ok'] : e.state === 'fallback' ? ['warning', 'enc.fallback'] : ['neutral', 'enc.waiting'];
+  $('#encryption-status').className = `approval-status status-text tone-${tone}`;
+  $('#encryption-status-text').textContent = t(key, { provider });
+  $('#encryption-status-text').title = e.state === 'fallback' && e.error ? te(e.error) : '';
 }
 
 // "Windows-Freigabe merken": setting plus the real state of the Windows task.
@@ -819,6 +835,11 @@ $('#autostart-toggle').addEventListener('click', e => {
   e.currentTarget.setAttribute('aria-checked', String(enabled));
   quietly(action(e.currentTarget, () => api.call('autostart:set', { enabled }), enabled ? t('toast.startOn') : t('toast.startOff')));
 });
+$('#encryption-toggle').addEventListener('click', e => {
+  const enabled = e.currentTarget.getAttribute('aria-checked') !== 'true';
+  e.currentTarget.setAttribute('aria-checked', String(enabled));
+  quietly(action(e.currentTarget, () => api.call('encryption:set', { enabled }), enabled ? t('toast.encOn') : t('toast.encOff')));
+});
 $('#approval-toggle').addEventListener('click', e => {
   const remember = e.currentTarget.getAttribute('aria-checked') !== 'true';
   e.currentTarget.setAttribute('aria-checked', String(remember));
@@ -829,6 +850,25 @@ $('#check-update').addEventListener('click', e => quietly(action(e.currentTarget
   const info = await api.call('update:check');
   toast(info.updateAvailable ? t('toast.updateAvailable', { version: info.latest }) : t('toast.upToDate'));
 })));
+// Download (with progress), then ask before Leise DNS quits for the install.
+let downloading = false;
+api.onUpdateProgress(({ received, total }) => {
+  if (!downloading) return;
+  $('#update-status').className = 'approval-status status-text tone-neutral';
+  $('#update-status-text').textContent = t('ver.downloading', { percent: Math.floor(received / Math.max(total, 1) * 100) });
+});
+$('#install-update').addEventListener('click', async e => {
+  const button = e.currentTarget;
+  button.disabled = true; button.setAttribute('aria-busy', 'true'); downloading = true;
+  try {
+    const { version } = await api.call('update:download');
+    downloading = false;
+    $('#update-status-text').textContent = t('ver.ready', { version });
+    const ok = await confirmDialog({ title: t('dialog.update.title', { version }), text: t('dialog.update.text'), confirm: t('dialog.update.confirm'), symbol: 'refresh', danger: false });
+    if (ok) await api.call('update:install');
+  } catch (err) { toast(err.message, true); }
+  finally { downloading = false; button.disabled = false; button.removeAttribute('aria-busy'); if (snapshot) renderUpdate(snapshot.status); }
+});
 $('#open-update')?.addEventListener('click', () => quietly(api.call('update:open').catch(err => { toast(err.message, true); throw err; })));
 $('#export-rules')?.addEventListener('click', e => quietly(action(e.currentTarget, async () => {
   const result = await api.call('rules:export');

@@ -1,7 +1,10 @@
-const {app,BrowserWindow,Tray,Menu,nativeImage,ipcMain,dialog,screen,safeStorage,shell}=require('electron');
+const {app,BrowserWindow,Tray,Menu,nativeImage,ipcMain,dialog,screen,safeStorage,shell,net}=require('electron');
 const path=require('node:path');
 const fs=require('node:fs');
 const os=require('node:os');
+const {spawn}=require('node:child_process');
+const {downloadInstaller,INSTALL_ARGS}=require('./updater');
+let downloadedInstaller=null,installAfterQuit=null;
 const {ServiceClient}=require('./service-client');
 const {errorLog}=require('../core/error-log');
 const {helpUrl}=require('../core/help-links');
@@ -101,6 +104,22 @@ async function start() {
         if(!/^https:\/\/github\.com\/Paulchen1409\/leise-dns\/releases\//.test(url))throw new Error('Kein Release-Link.');
         await shell.openExternal(url);return {ok:true};
       }
+      // Update in the app: download and check here, install only after DNS is restored on quit.
+      if(action==='update:download'){
+        if(smoke)throw new Error('Im Testmodus wird nichts installiert.');
+        const info=await service.call('update:info');
+        if(!info?.updateAvailable)throw new Error('Es gibt keine neuere Version.');
+        downloadedInstaller=null;
+        const file=await downloadInstaller(info.download,{dir:path.join(app.getPath('temp'),'leise-dns-update'),fetchImpl:(url,options)=>net.fetch(url,options),
+          onProgress:(received,total)=>send('leise:update-progress',{received,total},[main])});
+        downloadedInstaller={file,version:info.latest};
+        return {ok:true,value:{version:info.latest}};
+      }
+      if(action==='update:install'){
+        if(!downloadedInstaller)throw new Error('Das Update ist noch nicht geladen.');
+        if(service.status?.busy)throw new Error(text('waitQuit'));
+        installAfterQuit=downloadedInstaller;app.quit();return {ok:true};
+      }
       if(action==='rules:export'){
         const data=await service.call('rules:export');
         const chosen=await dialog.showSaveDialog(main,{defaultPath:text('rulesFile'),filters:[{name:'JSON',extensions:['json']}]});
@@ -179,5 +198,14 @@ app.on('before-quit',event=>{
   if(exitReady || !service)return;event.preventDefault();if(quitting)return;
   if(service.status?.busy){dialog.showMessageBox(main,{type:'info',message:text('waitQuit')});return;}
   quitting=true;
-  service.close().then(()=>{exitReady=true;tray?.destroy();app.quit();}).catch(e=>{quitting=false;openDashboard();dialog.showErrorBox(text('resetFailed'),e.message+'\n'+text('resetFailedHint'));});
+  service.close().then(()=>{
+    exitReady=true;tray?.destroy();
+    // DNS is restored and the service has ended: now the installer may replace the app.
+    // It updates silently and starts Leise DNS again (see updater.js).
+    if(installAfterQuit) {
+      try {spawn(installAfterQuit.file,INSTALL_ARGS,{detached:true,stdio:'ignore',windowsHide:false}).unref();}
+      catch(e){log.write('app',e);}
+    }
+    app.quit();
+  }).catch(e=>{quitting=false;installAfterQuit=null;openDashboard();dialog.showErrorBox(text('resetFailed'),e.message+'\n'+text('resetFailedHint'));});
 });

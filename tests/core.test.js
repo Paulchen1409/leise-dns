@@ -399,3 +399,58 @@ test('Fehlerprotokoll: neueste zuerst, liest auch das Format von 0.7.3 und bleib
     assert.match(log.text(),/Dritter[\s\S]*Nach dem Umbenennen/);
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+async function mockDoh({fail=false}={}) {
+  const http2=require('node:http2');const {LocalCA}=require('../src/core/local-ca');
+  const ca=LocalCA.create();const {cert,key}=ca.issue('doh.test');const seen=[];
+  const server=http2.createSecureServer({cert,key},(req,res)=>{
+    const chunks=[];req.on('data',c=>chunks.push(c));req.on('end',()=>{
+      if(fail){res.writeHead(503);res.end();return;}
+      const q=packet.decode(Buffer.concat(chunks));seen.push({id:q.id,name:q.questions[0].name,path:req.url,type:req.headers['content-type']});
+      res.writeHead(200,{'content-type':'application/dns-message'});
+      res.end(packet.encode({type:'response',id:q.id,flags:packet.RECURSION_AVAILABLE,questions:q.questions,answers:[{type:'A',name:q.questions[0].name,ttl:120,data:'198.51.100.7'}]}));
+    });
+  });
+  const sessions=new Set();server.on('session',s=>{sessions.add(s);s.on('close',()=>sessions.delete(s));});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  return {seen,ca:ca.pem,port:server.address().port,provider:{address:'127.0.0.1',host:'doh.test',path:'/dns-query',port:server.address().port,ca:ca.pem,timeout:800},close:()=>new Promise(r=>{server.close(()=>r());for(const s of sessions)s.destroy();})};
+}
+test('DNS über HTTPS: Antwort mit ursprünglicher ID, Zertifikat wird geprüft',async()=>{
+  const {DohClient}=require('../src/core/doh');const doh=await mockDoh();
+  const client=new DohClient(doh.provider);
+  try {
+    const answer=packet.decode(await client.query(packet.encode({type:'query',id:4321,flags:packet.RECURSION_DESIRED,questions:[{name:'example.org',type:'A'}]})));
+    assert.equal(answer.id,4321);assert.equal(answer.answers[0].data,'198.51.100.7');
+    assert.deepEqual(doh.seen[0],{id:0,name:'example.org',path:'/dns-query',type:'application/dns-message'});
+    const untrusted=new DohClient({...doh.provider,ca:undefined});
+    await assert.rejects(untrusted.query(packet.encode({type:'query',id:1,questions:[{name:'example.org',type:'A'}]})));
+    untrusted.close();
+    const wrongName=new DohClient({...doh.provider,host:'other.test'});
+    await assert.rejects(wrongName.query(packet.encode({type:'query',id:1,questions:[{name:'example.org',type:'A'}]})));
+    wrongName.close();
+  } finally {client.close();await doh.close();}
+});
+test('Weiterleitung: verschlüsselt zum Anbieter, VPN-Namen direkt, bei Ausfall unverschlüsselt statt ohne Internet',async()=>{
+  const doh=await mockDoh();const plain=await mockUpstream();const store=new Store(':memory:');
+  const proxy=new DnsProxy({store,port:0,hosts:['127.0.0.1'],upstreamPort:plain.port,timeout:300,cache:{maxEntries:0}});
+  proxy.upstream=()=>'127.0.0.1';proxy.encrypted=()=>true;let provider=doh.provider;proxy.dohProvider=()=>provider;
+  const states=[];proxy.on('doh',s=>states.push(s.state));
+  const ask=async name=>packet.decode(await proxy.handle(packet.encode({type:'query',id:8,flags:packet.RECURSION_DESIRED,questions:[{name,type:'A'}]})));
+  try {
+    assert.equal((await ask('www.example.org')).answers[0].data,'198.51.100.7');
+    assert.equal(doh.seen.length,1);assert.equal(plain.calls,0);assert.equal(proxy.doh.state,'ok');
+    proxy.splitDns=()=>[{suffix:'corp.example',servers:['127.0.0.1']}];
+    assert.equal((await ask('intranet.corp.example')).answers[0].data,'203.0.113.10');
+    assert.equal(doh.seen.length,1);assert.equal(plain.calls,1);proxy.splitDns=()=>[];
+    // Provider unreachable over HTTPS: answered unencrypted, and HTTPS is not tried again right away.
+    provider={...doh.provider,port:1};proxy.closeDoh();
+    assert.equal((await ask('fallback.example.org')).answers[0].data,'203.0.113.10');
+    assert.equal(proxy.doh.state,'fallback');assert.equal(plain.calls,2);
+    const started=Date.now();await ask('next.example.org');assert.ok(Date.now()-started<200);assert.equal(plain.calls,3);
+    // After the pause it tries HTTPS again and recovers.
+    provider=doh.provider;proxy.doh.pausedUntil=0;
+    assert.equal((await ask('back.example.org')).answers[0].data,'198.51.100.7');assert.equal(proxy.doh.state,'ok');
+    assert.deepEqual(states,['ok','fallback','ok']);
+    proxy.encrypted=()=>false;await ask('plain.example.org');assert.equal(plain.calls,4);assert.equal(proxy.doh.state,'off');
+  } finally {proxy.closeDoh();await doh.close();await plain.close();store.close();}
+});

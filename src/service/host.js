@@ -41,6 +41,11 @@ const methods = {
     const next = lang === 'en' ? 'en' : 'de';
     if (service.store.get('lang', 'de') !== next) { service.store.set('lang', next); service.changed(); }
   },
+  // The latest check, refreshed if older than an hour, so the installer data is current.
+  'update:info': async () => {
+    const last = service.updateInfo || service.store.get('updateCheck', null);
+    return (!last || !('download' in last) || Date.now() - (last.checked || 0) > 3600000) ? service.checkForUpdate({ force: true }) : last;
+  },
   'update:url': () => service.updateInfo?.url || service.store.get('updateCheck', null)?.url || '',
   'blockpage:info': () => ({ status: service.blockPage?.status() || null, port: service.blockPage?.ports.http || 80 }),
   'rules:export': () => service.store.exportRules(),
