@@ -133,7 +133,15 @@ class BlockPage {
     return {running:!!this.httpServer,address:this.address,error:this.error,conflict:this.conflict,
       https:{enabled:!!this.tlsServer,installed:this.installed,busy:this.busy,error:this.httpsError,expires:this.ca?.expires || null,conflict:this.httpsConflict}};
   }
+  // Runs in the same process as the DNS service: a malformed request must never throw out of here.
   handle(req,res) {
+    try {this.respond(req,res);}
+    catch {
+      if(res.headersSent){res.destroy();return;}
+      res.writeHead(400,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'});res.end('Bad Request');
+    }
+  }
+  respond(req,res) {
     const url=new URL(req.url || '/','http://leise.invalid');
     const host=String(req.socket.servername || req.headers.host || '').toLowerCase().replace(/:\d+$/,'').replace(/\.$/,'').slice(0,253);
     let threat=null,domain=host,preview=false;

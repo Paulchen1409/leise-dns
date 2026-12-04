@@ -134,3 +134,19 @@ test('Lokale Zertifizierungsstelle: CA ohne Unter-CAs, kurzlebige Zertifikate je
   assert.ok(new Date(leaf.validTo)-Date.now()<=7*86400000+1000);
   assert.throws(()=>ca.issue('evil"name'),/Ungültig/);
 });
+
+test('Kaputte Anfrage-Adressen bringen den Prozess nicht zum Absturz',async()=>{
+  const net=require('node:net');const store=threatStore();
+  const page=new BlockPage({store,address:'127.0.0.1',ports:{http:0,https:0},certStore:fakeCertStore()});
+  const crashes=[];const onCrash=e=>crashes.push(e);process.on('uncaughtException',onCrash);
+  try {
+    await page.start();const port=page.httpServer.address().port;
+    for(const target of ['http://[x/','http://a:b/']) {
+      const first=await new Promise((resolve,reject)=>{const c=net.connect(port,'127.0.0.1',()=>c.write(`GET ${target} HTTP/1.1\r\nHost: a\r\n\r\n`));
+        c.once('data',d=>{c.destroy();resolve(String(d).split('\r\n')[0]);});c.on('error',reject);setTimeout(()=>{c.destroy();resolve('timeout');},2000);});
+      assert.equal(first,'HTTP/1.1 400 Bad Request');
+    }
+    assert.deepEqual(crashes,[]);
+    assert.equal((await get(port,'phish.example.com')).status,403);
+  } finally {process.off('uncaughtException',onCrash);await page.stop();store.close();}
+});

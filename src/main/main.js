@@ -14,6 +14,20 @@ if(smoke)app.disableHardwareAcceleration();
 // Test captures must not depend on whether other windows cover this one.
 if(smoke){app.commandLine.appendSwitch('disable-features','CalculateNativeWinOcclusion');app.commandLine.appendSwitch('disable-renderer-backgrounding');app.commandLine.appendSwitch('disable-background-timer-throttling');}
 if(smoke)app.setPath('userData',path.join(smokeRoot,'.test-data/electron'));
+// The DNS service runs in this process. Electron's default for an uncaught error is a modal
+// dialog, which blocks the process and with it every DNS answer until someone clicks OK.
+// Instead: write it to error.log (kept small) and keep serving DNS.
+function logError(kind,e) {
+  const line=`${new Date().toISOString()} ${kind}: ${e?.stack || e}\n`;
+  try {
+    const file=path.join(app.getPath('userData'),'error.log');
+    if(fs.existsSync(file) && fs.statSync(file).size>512*1024)fs.renameSync(file,file+'.old');
+    fs.appendFileSync(file,line);
+  }catch{/* Logging must not fail the app. */}
+  if(smoke)console.error(line);
+}
+process.on('uncaughtException',e=>logError('uncaughtException',e));
+process.on('unhandledRejection',e=>logError('unhandledRejection',e));
 const gotLock=app.requestSingleInstanceLock();
 if(!gotLock){app.quit();}else{
   app.on('second-instance',()=>openDashboard());

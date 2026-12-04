@@ -46,7 +46,7 @@ class Service extends EventEmitter {
       }
     },1000);
     this.inspector=setInterval(()=>{if(!this.busy)this.dns.inspect().then(()=>this.changed()).catch(()=>{});},15000);
-    this.pruner=setInterval(()=>this.store.prune(),60000);
+    this.pruner=setInterval(()=>{try{this.store.prune();}catch(e){this.error=e.message;this.changed();}},60000);
     this.changed();
     if(download) {
       for(const l of this.store.lists().filter(l=>l.enabled && !l.updated))this.filters.update(l.id).catch(()=>{});
