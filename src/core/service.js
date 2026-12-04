@@ -7,11 +7,13 @@ const {PROVIDERS}=require('./doh');
 const {Filters}=require('./filters');
 const {BlockPage}=require('./block-page');
 const {WindowsDns}=require('../platform/windows-dns');
+const {ProgramWatcher}=require('../platform/dns-programs');
 const {parseRelease,RELEASE}=require('./updates');
 const {version:APP_VERSION}=require('../../package.json');
 class Service extends EventEmitter {
   // blockPage: options for the local block page (off unless given, e.g. in tests).
-  constructor(dataPath,{port=53,dns,blockPage=null}={}) {
+  // programs: which program asked (Windows DNS-Client log); off with a simulated DNS (tests).
+  constructor(dataPath,{port=53,dns,blockPage=null,programs=dns?null:new ProgramWatcher()}={}) {
     super();fs.mkdirSync(dataPath,{recursive:true});this.store=new Store(path.join(dataPath,'leise.sqlite'));
     this.dns=dns || new WindowsDns(dataPath,{remember:()=>this.store.get('rememberApproval',true)});this.proxy=new DnsProxy({store:this.store,port});this.error='';this.busy=false;this.closing=false;
     this.mode=this.store.get('mode',{kind:'active'});
@@ -28,6 +30,13 @@ class Service extends EventEmitter {
     this.proxy.on('fault',e=>{this.error=e.message;this.changed();});
     this.store.onFlushError=e=>this.proxy.emit('fault',e);
     this.filters=new Filters(this.store,()=>this.changed());
+    this.programs=programs;
+    this.proxy.on('threat',t=>this.emit('threat',t));
+    if(programs) {
+      this.proxy.programFor=domain=>programs.lookup(domain);
+      programs.on('call',call=>this.store.assignProgram(call.name,call.program,call.time));
+      programs.on('state',({state})=>{this.store.tracksPrograms=state==='enabled';this.changed();});
+    }
   }
   changed() {this.emit('changed',this.status());}
   status() {
@@ -40,13 +49,15 @@ class Service extends EventEmitter {
       memory:this.store.memory(),
       version:APP_VERSION,update:this.updateInfo || null,lang:this.store.get('lang','de')==='en'?'en':'de',
       approval:{remember:this.store.get('rememberApproval',true),task:this.dns.task?.state || 'unknown',error:this.dns.task?.error || ''},upstream:this.store.get('upstream','cloudflare'),port:this.proxy.port,
-      encryption:{enabled:this.store.get('encryption',true),state:this.proxy.doh.state,error:this.proxy.doh.error}};
+      encryption:{enabled:this.store.get('encryption',true),state:this.proxy.doh.state,error:this.proxy.doh.error},
+      programs:{state:this.programs?.state || 'unsupported',error:this.programs?.error || ''},notifyThreats:this.store.get('notifyThreats',true)};
   }
   async start({download=true}={}) {
     try{await this.proxy.start();this.proxy.warmDoh();}catch(e){this.error=e.message;}
     try{await this.dns.inspect();}catch(e){this.error=e.message;}
     await this.blockPage?.start();
     this.dns.refreshTask?.().then(()=>this.changed()).catch(()=>{});
+    this.programs?.refresh().catch(()=>{});
     this.timer=setInterval(()=>{
       if(this.mode.kind==='timed' && this.mode.until<=Date.now() && !this.busy) {
         this.setMode('active').catch(e=>{this.mode={kind:'off'};this.store.set('mode',this.mode);this.error='Die Pause ist beendet, aber das Einschalten ist fehlgeschlagen: '+e.message;this.changed();});
@@ -130,6 +141,16 @@ class Service extends EventEmitter {
         return;
       }
       case 'dns:inspect':await this.dns.inspect();this.changed();return;
+      case 'programs:set': {
+        if(typeof args.enabled!=='boolean')throw new Error('Ungültige Einstellung.');
+        if(!this.programs)throw new Error('Die Programm-Erkennung gibt es nur unter Windows.');
+        this.changed();
+        try{await this.programs.setEnabled(args.enabled);}finally{this.changed();}
+        return;
+      }
+      case 'notify:set':
+        if(typeof args.enabled!=='boolean')throw new Error('Ungültige Einstellung.');
+        this.store.set('notifyThreats',args.enabled);this.changed();return;
       default:throw new Error('Unbekannte Aktion.');
     }
   }
@@ -146,6 +167,7 @@ class Service extends EventEmitter {
     this.closing=true;
     try {await this.dns.close();}catch(e){this.closing=false;throw e;}
     clearInterval(this.timer);clearInterval(this.inspector);clearInterval(this.pruner);clearTimeout(this.updateStart);clearInterval(this.updater);clearTimeout(this.updateCheckTimer);
+    this.programs?.stop();
     await this.proxy.stop();
     await this.blockPage?.stop();
     // Pending filter downloads can still finish. SQLite is checkpointed by each committed transaction.

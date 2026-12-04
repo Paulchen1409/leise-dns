@@ -20,7 +20,7 @@ function seed(service) {
       const status=r<27?'blocked':r<29?'error':'allowed';
       const list=status==='blocked'?BLOCKED:status==='error'?FAILED:ALLOWED;
       const domain=list[(n*31+(status==='blocked'?Math.floor(r/3):r))%list.length];
-      store.log({time:Math.min(now-1000,t+Math.floor(i*3600000/Math.max(load,1))),domain,type:i%4?'A':'AAAA',status,reason:status==='blocked'?(i%9?'Filterliste':'Eigene Sperrliste'):status==='error'?'Zeitüberschreitung':'',ms:12+i%40});
+      store.log({time:Math.min(now-1000,t+Math.floor(i*3600000/Math.max(load,1))),domain,type:i%4?'A':'AAAA',status,reason:status==='blocked'?(i%9?'Filterliste':'Eigene Sperrliste'):status==='error'?'Zeitüberschreitung':'',ms:12+i%40,program:['chrome.exe','Teams.exe','svchost.exe','OneDrive.exe',null][n%5]});
     }
   }
   store.replaceList('stevenblack',Array.from({length:1840},(_,i)=>`ads${i}.review.invalid`),37);

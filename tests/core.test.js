@@ -454,3 +454,85 @@ test('Weiterleitung: verschlüsselt zum Anbieter, VPN-Namen direkt, bei Ausfall 
     proxy.encrypted=()=>false;await ask('plain.example.org');assert.equal(plain.calls,4);assert.equal(proxy.doh.state,'off');
   } finally {proxy.closeDoh();await doh.close();await plain.close();store.close();}
 });
+
+test('Programme: nachträgliche Zuordnung, Suche und Export', () => {
+  const store = new Store(':memory:'); store.tracksPrograms = true;
+  try {
+    const now = Date.now();
+    const early = store.enqueue({ domain: 'telemetry.example.net', type: 'A', status: 'blocked', reason: 'Filterliste', ms: 0, time: now });
+    store.flush();
+    // Windows reports the caller after the entry was written.
+    assert.equal(store.assignProgram('telemetry.example.net', 'helper.exe', now + 400), 1);
+    assert.equal(early.program, 'helper.exe');
+    assert.equal(store.queries({})[0].program, 'helper.exe');
+    // ... or before it was written.
+    const late = store.enqueue({ domain: 'cdn.example.org', type: 'A', status: 'allowed', ms: 1 });
+    store.assignProgram('cdn.example.org', 'chrome.exe', Date.now());
+    assert.equal(late.program, 'chrome.exe');
+    store.enqueue({ domain: 'known.example.org', type: 'A', status: 'allowed', ms: 1, program: 'outlook.exe' });
+    // Too far apart in time: not the same call.
+    store.enqueue({ domain: 'old.example.org', type: 'A', status: 'allowed', ms: 1, time: now - 60000 });
+    assert.equal(store.assignProgram('old.example.org', 'x.exe', now), 0);
+    assert.deepEqual(store.queries({ search: 'chrome' }).map(r => r.domain), ['cdn.example.org']);
+    assert.equal(store.exportQueries({ search: 'outlook' })[0].program, 'outlook.exe');
+    const { queriesToCsv } = require('../src/core/query-export');
+    assert.match(queriesToCsv(store.exportQueries({ search: 'helper' })), /,helper\.exe\r\n/);
+  } finally { store.close(); }
+});
+
+test('Programm-Erkennung: liest Zeilen, ordnet zu und startet nach Abbruch neu', async () => {
+  const { ProgramWatcher } = require('../src/platform/dns-programs');
+  const { EventEmitter } = require('node:events'); const { PassThrough } = require('node:stream');
+  const children = [];
+  const spawnProcess = () => { const c = new EventEmitter(); c.stdout = new PassThrough(); c.stderr = new PassThrough(); c.kill = () => c.emit('exit', null); children.push(c); return c; };
+  const watcher = new ProgramWatcher({ spawnProcess, runProcess: async () => ({ stdout: 'enabled\r\n' }) });
+  const calls = [], states = [];
+  watcher.on('call', c => calls.push(c)); watcher.on('state', s => states.push(s.state));
+  try {
+    await watcher.refresh();
+    assert.equal(children.length, 1); assert.equal(watcher.state, 'starting');
+    const now = Date.now();
+    children[0].stdout.write(`#ready\r\n${now}\t4242\tsteam.exe\tAPI.Steampowered.com.\r\n${now}\t17\t\tnoname.example\r\n${now}\t9\tchr`);
+    children[0].stdout.write(`ome.exe\twww.example.org\r\n`);
+    await new Promise(r => setImmediate(r));
+    assert.equal(watcher.state, 'enabled');
+    assert.deepEqual(calls.map(c => [c.program, c.name]), [['steam.exe', 'api.steampowered.com'], ['chrome.exe', 'www.example.org']]);
+    assert.equal(watcher.lookup('api.steampowered.com'), 'steam.exe');
+    assert.equal(watcher.lookup('api.steampowered.com', now + 60000), null);
+    assert.equal(watcher.lookup('unknown.example'), null);
+    // Unexpected end: reported, then started again.
+    children[0].emit('exit', 1);
+    assert.equal(watcher.state, 'error');
+    await new Promise(r => setTimeout(r, 2200));
+    assert.equal(children.length, 2);
+    // Log switched off meanwhile: the script ends with code 2 and nothing restarts.
+    children[1].emit('exit', 2);
+    assert.equal(watcher.state, 'disabled');
+  } finally { watcher.stop(); }
+});
+
+test('Gefährliche Seiten: Ereignis vom DNS-Dienst, Benachrichtigungen gebremst', async () => {
+  const store = new Store(':memory:'); store.replaceList('phishingarmy', ['phish.example.com'], 0);
+  const proxy = new DnsProxy({ store, port: 0, hosts: ['127.0.0.1'] }); proxy.programFor = () => 'updater.exe';
+  const threats = []; proxy.on('threat', t => threats.push(t));
+  const ask = name => proxy.handle(packet.encode({ type: 'query', id: 1, flags: packet.RECURSION_DESIRED, questions: [{ name, type: 'A' }] }));
+  try {
+    await ask('login.phish.example.com'); await ask('use-application-dns.net');
+    assert.equal(threats.length, 1);
+    assert.equal(threats[0].domain, 'login.phish.example.com'); assert.equal(threats[0].category, 'phishing'); assert.equal(threats[0].entry.program, 'updater.exe');
+  } finally { store.close(); }
+
+  const { ThreatNotices } = require('../src/main/threat-notices');
+  let now = 0; const shown = []; let timer = null;
+  const notices = new ThreatNotices({ show: n => shown.push(n), now: () => now, setTimer: fn => (timer = fn, {}) });
+  const t = domain => ({ domain, category: 'malware', list: 'URLhaus' });
+  notices.add(t('a.example')); notices.add(t('a.example'));
+  assert.equal(shown.length, 1);
+  now = 600001; notices.add(t('a.example')); assert.equal(shown.length, 2);
+  notices.add(t('b.example')); notices.add(t('c.example')); notices.add(t('d.example'));
+  assert.deepEqual(shown.map(s => s.kind), ['single', 'single', 'single', 'single']);
+  notices.add(t('e.example')); notices.add(t('f.example'));
+  assert.equal(shown.length, 4);
+  now += 60000; timer();
+  assert.equal(shown.at(-1).kind, 'summary'); assert.equal(shown.at(-1).count, 3);
+});

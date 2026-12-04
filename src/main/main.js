@@ -1,9 +1,10 @@
-const {app,BrowserWindow,Tray,Menu,nativeImage,ipcMain,dialog,screen,safeStorage,shell,net}=require('electron');
+const {app,BrowserWindow,Tray,Menu,nativeImage,ipcMain,dialog,screen,safeStorage,shell,net,Notification}=require('electron');
 const path=require('node:path');
 const fs=require('node:fs');
 const os=require('node:os');
 const {spawn}=require('node:child_process');
 const {downloadInstaller,INSTALL_ARGS}=require('./updater');
+const {ThreatNotices}=require('./threat-notices');
 let downloadedInstaller=null,installAfterQuit=null;
 const {ServiceClient}=require('./service-client');
 const {errorLog}=require('../core/error-log');
@@ -26,6 +27,8 @@ if(smoke)app.setPath('userData',path.join(smokeRoot,'.test-data/electron'));
 log=errorLog(app.getPath('userData'));
 process.on('uncaughtException',e=>{log.write('app',e);if(smoke)console.error(e);});
 process.on('unhandledRejection',e=>{log.write('app',e);if(smoke)console.error(e);});
+// Windows shows notifications under this ID; it matches the installer's shortcut (build.appId).
+if(process.platform==='win32')app.setAppUserModelId('de.local.leisedns');
 const gotLock=app.requestSingleInstanceLock();
 if(!gotLock){app.quit();}else{
   app.on('second-instance',()=>openDashboard());
@@ -51,11 +54,15 @@ const TEXT={
   de:{active:'Schutz aktiv',inactive:'Schutz nicht aktiv',open:'Dashboard öffnen',pause5:'5 Minuten pausieren',on:'Schutz einschalten',quit:'Beenden und DNS zurücksetzen',
     dnsSetting:'DNS-Einstellung',startFailed:'Leise DNS konnte nicht starten',waitQuit:'Bitte die laufende DNS-Änderung abwarten und danach erneut beenden.',
     resetFailed:'DNS konnte noch nicht zurückgesetzt werden',resetFailedHint:'Die App bleibt geöffnet, damit dein DNS-Dienst weiterläuft. Bitte erneut versuchen.',
-    rulesFile:'leise-dns-regeln.json',queriesFile:'leise-dns-anfragen',diagnosticsFile:'leise-dns-diagnose.txt'},
+    rulesFile:'leise-dns-regeln.json',queriesFile:'leise-dns-anfragen',diagnosticsFile:'leise-dns-diagnose.txt',
+    threatTitle:'Gefährliche Seite gesperrt',threatsTitle:'Weitere gefährliche Seiten gesperrt',byProgram:'Aufgerufen von {program}',unknownProgram:'Programm unbekannt',
+    threatsBody:'{count} weitere Malware- oder Phishing-Adressen wurden in der letzten Minute gesperrt.',category:{malware:'Malware',phishing:'Phishing'}},
   en:{active:'Protection on',inactive:'Protection off',open:'Open dashboard',pause5:'Pause for 5 minutes',on:'Turn protection on',quit:'Quit and restore DNS',
     dnsSetting:'DNS setting',startFailed:'Leise DNS could not start',waitQuit:'Please wait for the current DNS change to finish, then quit again.',
     resetFailed:'DNS could not be restored yet',resetFailedHint:'The app stays open so your DNS service keeps running. Please try again.',
-    rulesFile:'leise-dns-rules.json',queriesFile:'leise-dns-queries',diagnosticsFile:'leise-dns-diagnostics.txt'}
+    rulesFile:'leise-dns-rules.json',queriesFile:'leise-dns-queries',diagnosticsFile:'leise-dns-diagnostics.txt',
+    threatTitle:'Dangerous site blocked',threatsTitle:'More dangerous sites blocked',byProgram:'Requested by {program}',unknownProgram:'Program unknown',
+    threatsBody:'{count} more malware or phishing addresses were blocked in the last minute.',category:{malware:'Malware',phishing:'Phishing'}}
 };
 const lang=()=>service?.status?.lang==='en'?'en':'de';
 const text=key=>TEXT[lang()][key];
@@ -70,6 +77,20 @@ function updateTray() {
   if(!tray)return;const s=service.status || {};tray.setImage(icon(!!s.active));tray.setToolTip(`Leise DNS · ${s.active?text('active'):text('inactive')}`);
   tray.setContextMenu(Menu.buildFromTemplate([{label:text('open'),click:openDashboard},{label:s.active?text('pause5'):text('on'),enabled:!s.busy && !!service.child,click:()=>service.invoke('mode',{kind:s.active?'5':'active'}).catch(e=>dialog.showErrorBox(text('dnsSetting'),e.message))},{type:'separator'},{label:text('quit'),click:()=>app.quit()}]));
 }
+// Windows notification for a blocked malware/phishing request. A click opens the query log
+// filtered to that domain. Programs in the background are the interesting case: there no
+// browser shows the block page.
+function showThreat({kind,threat,count}) {
+  if(smoke || !Notification.isSupported())return;
+  const T=TEXT[lang()];
+  const body=kind==='single'
+    ? `${threat.domain}\n${T.category[threat.category] || ''} · ${threat.list}\n${threat.program?T.byProgram.replace('{program}',threat.program):T.unknownProgram}`
+    : T.threatsBody.replace('{count}',String(count));
+  const notice=new Notification({title:kind==='single'?T.threatTitle:T.threatsTitle,body,icon:path.join(__dirname,'../../assets/icon.ico'),silent:false});
+  notice.on('click',()=>{openDashboard();send('leise:navigate',{page:'queries',search:kind==='single'?threat.domain:'',status:'blocked'},[main]);});
+  notice.show();
+}
+let send=()=>{};
 // A text file for support: version, system, the protection status and the error log.
 function diagnosticsReport() {
   const s=service.status || {};
@@ -172,7 +193,9 @@ async function start() {
       return {ok:true,value};
     }catch(e){return {ok:false,error:e.message};}
   });
-  const send=(event,data,windows=[main,popup])=>{for(const w of windows)if(w && !w.isDestroyed())w.webContents.send(event,data);};
+  send=(event,data,windows=[main,popup])=>{for(const w of windows)if(w && !w.isDestroyed())w.webContents.send(event,data);};
+  const notices=new ThreatNotices({show:showThreat});
+  service.on('threat',threat=>notices.add(threat));
   service.on('changed',()=>{send('leise:changed');updateTray();});
   // Only the dashboard lists queries, and only while it is on screen.
   service.on('query',()=>{if(main.isVisible() && !main.isMinimized())send('leise:query',null,[main]);});

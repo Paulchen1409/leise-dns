@@ -57,6 +57,8 @@ class DnsProxy extends EventEmitter {
     this.splitDns=()=>[];
     // DNS over HTTPS to the provider: off unless the service turns it on (see Service).
     this.encrypted=()=>false;this.dohProvider=()=>null;
+    // The program that asked, if known already (see platform/dns-programs.js).
+    this.programFor=()=>null;
     this.doh={clients:new Map(),state:'unknown',error:'',pausedUntil:0};
   }
   // VPN split DNS: names under a VPN adapter's DNS suffix go to that VPN's own DNS server,
@@ -102,13 +104,14 @@ class DnsProxy extends EventEmitter {
     if(query.questions.length!==1 || (query.flags & 0x7800))return reply(query,4);
     if(this.inflight>=256)return reply(query,2);
     this.inflight++;
-    const q=query.questions[0]; const domain=q.name.toLowerCase().replace(/\.$/,'');let status='allowed',reason='Erlaubt';
+    const q=query.questions[0]; const domain=q.name.toLowerCase().replace(/\.$/,'');let status='allowed',reason='Erlaubt',danger=null;
     try {
       let result; const canary=this.active() && (domain===DOH_CANARY || domain.endsWith('.'+DOH_CANARY)) && !matches(this.store.white,domain);
       const block=canary ? DOH_REASON : this.active() ? this.store.reason(domain) : null;
       if(block) {
         status='blocked';reason=block;
-        const page=!canary && this.store.threat?.(domain) ? this.blockPage() : null;
+        danger=!canary ? this.store.threat?.(domain) || null : null;
+        const page=danger ? this.blockPage() : null;
         result=page?blockPageReply(query,page):reply(query,3);
       }
       else {
@@ -137,7 +140,11 @@ class DnsProxy extends EventEmitter {
     finally {
       this.inflight--;
       // Queued, not written here: the answer goes out without waiting for the database.
-      try {const entry=this.store.enqueue({domain,type:q.type,status,reason,ms:Date.now()-started});this.emit('query',entry);}catch(e){this.emit('fault',e);}
+      try {
+        const entry=this.store.enqueue({domain,type:q.type,status,reason,ms:Date.now()-started,program:this.programFor(domain) || null});this.emit('query',entry);
+        // Malware or phishing: the app may show a notification (see Service).
+        if(danger)this.emit('threat',{domain,category:danger.category,list:danger.list,entry});
+      }catch(e){this.emit('fault',e);}
     }
   }
   async start() {

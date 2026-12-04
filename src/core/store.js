@@ -31,6 +31,8 @@ class Store {
       CREATE TABLE IF NOT EXISTS hours (time INTEGER PRIMARY KEY, total INTEGER NOT NULL, blocked INTEGER NOT NULL, errors INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS top_domains (day TEXT, domain TEXT, count INTEGER NOT NULL, PRIMARY KEY(day,domain));`);
     if (!this.db.prepare('PRAGMA table_info(lists)').all().some(c => c.name === 'category')) this.db.exec("ALTER TABLE lists ADD COLUMN category TEXT NOT NULL DEFAULT 'ads'");
+    // The program that asked (0.10): filled in when Windows reports it, often a moment later.
+    if (!this.db.prepare('PRAGMA table_info(queries)').all().some(c => c.name === 'program')) this.db.exec('ALTER TABLE queries ADD COLUMN program TEXT');
     for (const column of ['rules', 'used']) {
       if (!this.db.prepare('PRAGMA table_info(lists)').all().some(c => c.name === column)) this.db.exec(`ALTER TABLE lists ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     }
@@ -148,11 +150,11 @@ class Store {
     const now = entry.time || Date.now(); const hour = Math.floor(now / 3600000) * 3600000;
     const d = new Date(now); const day = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
     const s = this.logStatements ??= {
-      query: this.db.prepare('INSERT INTO queries(time,domain,type,status,reason,ms) VALUES(?,?,?,?,?,?)'),
+      query: this.db.prepare('INSERT INTO queries(time,domain,type,status,reason,ms,program) VALUES(?,?,?,?,?,?,?)'),
       hour: this.db.prepare('INSERT INTO hours VALUES(?,?,?,?) ON CONFLICT(time) DO UPDATE SET total=total+excluded.total,blocked=blocked+excluded.blocked,errors=errors+excluded.errors'),
       top: this.db.prepare('INSERT INTO top_domains VALUES(?,?,1) ON CONFLICT(day,domain) DO UPDATE SET count=count+1')
     };
-    const row = s.query.run(now,entry.domain,entry.type,entry.status,entry.reason || '', entry.ms || 0);
+    const row = s.query.run(now,entry.domain,entry.type,entry.status,entry.reason || '', entry.ms || 0, entry.program || null);
     entry.id = Number(row.lastInsertRowid); entry.time = now;
     s.hour.run(hour,1,Number(entry.status === 'blocked'),Number(entry.status === 'error'));
     if (entry.status === 'blocked') s.top.run(day,entry.domain);
@@ -162,6 +164,7 @@ class Store {
   enqueue(entry) {
     entry.time ||= Date.now();
     (this.pending ??= []).push(entry);
+    if (!entry.program && this.tracksPrograms) this.awaitProgram(entry);
     // Never written inline: the caller is about to send a DNS answer. Large batches go out right after it.
     const run = () => { this.flushTimer = null; try { this.flush(); } catch (e) { this.onFlushError?.(e); } };
     if (this.pending.length >= 200 && !this.flushSoon) { this.flushSoon = true; setImmediate(() => { this.flushSoon = false; run(); }); }
@@ -183,10 +186,33 @@ class Store {
     }
     finally { this.db.exec('PRAGMA busy_timeout=3000'); }
   }
+  // Windows usually reports the asking program a few hundred milliseconds after the query was
+  // answered. Entries without one wait here briefly; assignProgram() fills them in, also when
+  // they are already written.
+  awaitProgram(entry) {
+    const waiting = (this.unassigned ??= new Map());
+    let list = waiting.get(entry.domain);
+    if (!list) waiting.set(entry.domain, list = []);
+    list.push(entry);
+    if (waiting.size > 3000) {
+      const cut = Date.now() - 20000;
+      for (const [domain, entries] of waiting) { const kept = entries.filter(e => e.time >= cut); if (kept.length) waiting.set(domain, kept); else waiting.delete(domain); }
+    }
+  }
+  assignProgram(domain, program, at = Date.now()) {
+    const list = this.unassigned?.get(domain); if (!list || !program) return 0;
+    const matched = list.filter(e => Math.abs(e.time - at) < 20000);
+    if (!matched.length) return 0;
+    const rest = list.filter(e => !matched.includes(e));
+    if (rest.length) this.unassigned.set(domain, rest); else this.unassigned.delete(domain);
+    const update = this.db.prepare('UPDATE queries SET program=? WHERE id=? AND program IS NULL');
+    for (const e of matched) { e.program = program; if (e.id) { try { update.run(program, e.id); } catch { /* busy: the name stays without program */ } } }
+    return matched.length;
+  }
   queries({search = '', status = 'all', before = null} = {}) {
     this.flush();
-    const term = String(search).slice(0,253).replace(/[!%_]/g,'!$&');
-    return this.db.prepare(`SELECT * FROM queries WHERE domain LIKE ? ESCAPE '!' AND (?='all' OR status=?) AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 200`).all(`%${term}%`,status,status,before,before);
+    const term = `%${String(search).slice(0,253).replace(/[!%_]/g,'!$&')}%`;
+    return this.db.prepare(`SELECT * FROM queries WHERE (domain LIKE ? ESCAPE '!' OR program LIKE ? ESCAPE '!') AND (?='all' OR status=?) AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 200`).all(term,term,status,status,before,before);
   }
   stats(days = 1) {
     days = [1,7,30].includes(days) ? days : 1; this.flush();
@@ -201,10 +227,10 @@ class Store {
     return {...totals, rate:totals.total ? totals.blocked/totals.total*100 : 0, history, top};
   }
   exportQueries({ search = '', status = 'all' } = {}) {
-    const term = String(search).slice(0, 253).replace(/[!%_]/g, '!$&');
+    const term = `%${String(search).slice(0, 253).replace(/[!%_]/g, '!$&')}%`;
     if (!['all', 'allowed', 'blocked', 'error'].includes(status)) throw new Error('Ungültiger Status.');
     this.flush();
-    return this.db.prepare(`SELECT time,domain,type,status,reason,ms FROM queries WHERE domain LIKE ? ESCAPE '!' AND (?='all' OR status=?) ORDER BY id DESC LIMIT ?`).all(`%${term}%`, status, status, Store.KEEP_MAX);
+    return this.db.prepare(`SELECT time,domain,type,status,reason,ms,program FROM queries WHERE (domain LIKE ? ESCAPE '!' OR program LIKE ? ESCAPE '!') AND (?='all' OR status=?) ORDER BY id DESC LIMIT ?`).all(term, term, status, status, Store.KEEP_MAX);
   }
   prune() {
     // Everything for 7 days at most. Allowed queries: the latest KEEP_ALL entries (about a day of

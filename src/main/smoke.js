@@ -125,6 +125,7 @@ async function run({main,popup,service,root}) {
   }
   viewer.destroy();
   await size(1280,900);await go('settings');await js(`document.querySelector('#blockpage-https-toggle').closest('article').scrollIntoView({block:'center'})`);await wait(400);await shot('settings-blockpage');
+  await js(`document.querySelector('#programs-panel').scrollIntoView({block:'center'})`);await wait(400);await shot('settings-programs');
   await js(`document.querySelector('#diagnostics').scrollIntoView({block:'center'})`);await wait(400);await shot('settings-diagnostics');
   const diagnostics=await js(`document.querySelector('#diag-status-text').textContent`);
   if(!/Fehler|Einträge/.test(diagnostics))throw new Error('Diagnose nicht geladen: '+diagnostics);

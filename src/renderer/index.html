@@ -39,7 +39,7 @@
         <div class="local-title"><i data-icon="computer"></i><span data-i18n="local.title">Nur auf diesem PC</span></div>
         <p data-i18n="local.text">Router und Heimnetz bleiben unverändert. Regeln und Statistiken bleiben auf diesem Gerät.</p>
       </div>
-      <p class="version" id="app-version">Leise DNS · Version 0.9.0</p>
+      <p class="version" id="app-version">Leise DNS · Version 0.10.0</p>
     </div>
   </aside>
 
@@ -196,7 +196,7 @@
     <!-- Anfragen -->
     <section id="page-queries" class="page" hidden>
       <div class="log-toolbar glass glass-thin" id="log-toolbar" data-lens="18" role="toolbar" aria-label="Anfragen filtern" data-i18n-aria="queries.toolbar">
-        <label class="field field-pill log-search"><i data-icon="search"></i><input id="query-search" type="search" placeholder="Domain suchen" aria-label="Anfragen nach Domain filtern" data-i18n-placeholder="queries.search" data-i18n-aria="queries.searchAria" autocomplete="off" spellcheck="false"></label>
+        <label class="field field-pill log-search"><i data-icon="search"></i><input id="query-search" type="search" placeholder="Domain oder Programm suchen" aria-label="Anfragen nach Domain filtern" data-i18n-placeholder="queries.search" data-i18n-aria="queries.searchAria" autocomplete="off" spellcheck="false"></label>
         <div class="segmented" id="query-status" role="group" aria-label="Nach Status filtern" data-i18n-aria="queries.statusAria">
           <span class="seg-thumb" aria-hidden="true"></span>
           <button data-status="all" aria-pressed="true" data-i18n="q.all">Alle</button>
@@ -321,6 +321,25 @@
           <div class="button-row">
             <button class="btn" data-preview="phishing"><i data-icon="shield-alert"></i><span data-i18n="bp.previewPhishing">Vorschau: Phishing</span></button>
             <button class="btn" data-preview="malware"><i data-icon="shield-alert"></i><span data-i18n="bp.previewMalware">Vorschau: Malware</span></button>
+          </div>
+        </article>
+
+        <article class="content panel form-panel" id="programs-panel">
+          <header class="form-head">
+            <h2 class="panel-title" data-i18n="prog.title">Programme und Warnungen</h2>
+            <p class="panel-sub" data-i18n="prog.sub">Sieh, welches Programm eine Adresse aufruft, und erfahre sofort, wenn etwas eine gefährliche Seite erreichen wollte.</p>
+          </header>
+          <div class="setting-row">
+            <div>
+              <h3 id="programs-label" data-i18n="prog.detect">Programme erkennen</h3>
+              <p data-i18n="prog.detectText">Leise DNS liest mit, welches Programm Windows nach einer Adresse fragt, und zeigt es bei den Anfragen. Dafür schaltet Windows einmalig sein DNS-Protokoll ein und fragt dabei nach Administratorrechten. Die Daten bleiben auf diesem PC. Programme mit eigenem DNS, etwa manche Browser-Einstellungen, erscheinen ohne Namen.</p>
+              <p class="approval-status status-text tone-neutral" id="programs-status"><span class="dot"></span><span id="programs-status-text" data-i18n="checking">Wird geprüft …</span></p>
+            </div>
+            <button class="switch switch-md" id="programs-toggle" role="switch" aria-checked="false" aria-labelledby="programs-label" aria-describedby="programs-status-text"><span class="switch-track-fill"></span><span class="switch-knob"><span class="spinner"></span></span></button>
+          </div>
+          <div class="setting-row">
+            <div><h3 id="notify-label" data-i18n="notify.title">Bei gefährlichen Seiten benachrichtigen</h3><p data-i18n="notify.text">Windows-Meldung, sobald eine Malware- oder Phishing-Adresse gesperrt wurde – besonders wichtig, wenn ein Programm im Hintergrund sie aufruft und kein Browser die Sperrseite zeigt. Dieselbe Adresse meldet Leise DNS höchstens alle 10 Minuten.</p></div>
+            <button class="switch switch-md" id="notify-toggle" role="switch" aria-checked="true" aria-labelledby="notify-label"><span class="switch-track-fill"></span><span class="switch-knob"><span class="spinner"></span></span></button>
           </div>
         </article>
 

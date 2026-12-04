@@ -73,6 +73,12 @@ async function start(options) {
   service.on('changed', status => send({ type: 'changed', status }));
   // The dashboard only needs to know that something happened, not every single query.
   service.on('query', () => { if (!queryTimer) queryTimer = setTimeout(() => { queryTimer = null; send({ type: 'query' }); }, 400); });
+  // Malware/phishing blocked: the app shows a Windows notification. Windows usually names the
+  // asking program a moment after the answer, so the message waits for it briefly.
+  service.on('threat', ({ domain, category, list, entry }) => {
+    if (!service.store.get('notifyThreats', true)) return;
+    setTimeout(() => send({ type: 'threat', domain, category, list, program: entry.program || service.programs?.lookup(domain) || null }), 1500);
+  });
   await service.start({ download: !options.smoke });
   send({ type: 'ready', status: service.status() });
 }

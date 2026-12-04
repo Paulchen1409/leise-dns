@@ -31,6 +31,7 @@ class ServiceClient extends EventEmitter {
       case 'failed': clearTimeout(timer); reject(new Error(message.error)); break;
       case 'changed': this.status = message.status; this.emit('changed', this.status); break;
       case 'query': this.emit('query'); break;
+      case 'threat': this.emit('threat', { domain: message.domain, category: message.category, list: message.list, program: message.program }); break;
       case 'reply': {
         const call = this.calls.get(message.id); this.calls.delete(message.id);
         if (call) message.ok ? call.resolve(message.value) : call.reject(new Error(message.error));

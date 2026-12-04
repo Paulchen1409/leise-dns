@@ -215,6 +215,7 @@ function renderStatus(s) {
   $('#autoupdate-toggle').setAttribute('aria-checked', String(!!s.autoUpdate));
   renderApproval(s);
   renderEncryption(s);
+  renderPrograms(s);
   renderBlockPage(s);
 
   if (changed('adapters', [s.dns.adapters || [], window.LeiseI18n.lang()])) {
@@ -453,17 +454,19 @@ const STATUS = {
 };
 // Malware/phishing blocks carry "Phishing · <Liste>" as reason.
 const threatOf = r => r.status === 'blocked' ? (/^(Phishing|Malware) · /.exec(r.reason || '') || [])[1] || null : null;
+// The program that asked (when "Detect programs" is on). Clicking it filters the log by it.
+const programTag = program => program ? `<button type="button" class="program-tag" data-program="${esc(program)}" title="${esc(t('q.filterProgram', { program }))}">${esc(program)}</button>` : '';
 function queryRow(r, full) {
   const threat = threatOf(r);
   const [cls, symbol, labelKey] = threat ? ['is-threat', 'shield-alert', null] : STATUS[r.status] || STATUS.allowed;
   const label = threat || t(labelKey);
   const reason = te(r.reason);
-  const detail = [r.domain, r.type, reason].filter(Boolean).join(' · ');
+  const detail = [r.domain, r.type, reason, r.program ? t('q.program', { program: r.program }) : ''].filter(Boolean).join(' · ');
   const act = r.status === 'blocked'
     ? `<button class="btn btn-sm row-action" data-rule-domain="${esc(r.domain)}" data-rule-kind="white"${threat ? ` data-threat="${threat}"` : ''} aria-label="${esc(t('query.allowAria', { domain: r.domain }))}">${icon('allow')}${t('query.allow')}</button>`
     : `<button class="btn btn-sm row-action" data-rule-domain="${esc(r.domain)}" data-rule-kind="black" aria-label="${esc(t('query.blockAria', { domain: r.domain }))}">${icon('block')}${t('query.block')}</button>`;
   return `<tr data-id="${r.id}"><td class="cell-time" title="${esc(date(r.time))}">${time(r.time)}${full && new Date(r.time).toDateString() !== new Date().toDateString() ? `<small>${day(r.time)}</small>` : ''}</td>`
-    + `<td class="cell-domain" title="${esc(detail)}">${esc(r.domain)}${full && r.type ? `<span class="domain-type">${esc(r.type)}</span>` : ''}</td>`
+    + `<td class="cell-domain" title="${esc(detail)}">${esc(r.domain)}${full && r.type ? `<span class="domain-type">${esc(r.type)}</span>` : ''}${full ? programTag(r.program) : ''}</td>`
     + `<td><span class="status-text ${cls}" title="${esc(reason || label)}">${icon(symbol, 'icon-sm')}${label}</span></td>`
     + `${full ? `<td class="cell-action">${act}</td>` : ''}</tr>`;
 }
@@ -489,6 +492,12 @@ async function loadQueries({ reset = false } = {}) {
     newCount = 0;
     updateNewPill();
     return;
+  }
+  // Windows names the program a moment after the query: fill it into rows already shown.
+  for (const r of rows) {
+    if (!r.program || r.id > logTopId) continue;
+    const cell = body.querySelector(`tr[data-id="${r.id}"] .cell-domain`);
+    if (cell && !cell.querySelector('.program-tag')) cell.insertAdjacentHTML('beforeend', programTag(r.program));
   }
   const fresh = rows.filter(r => r.id > logTopId);
   if (!fresh.length) return;
@@ -664,6 +673,10 @@ document.addEventListener('click', e => {
     days = Number(b.dataset.days);
     press($('#range-group'), '[data-days]', x => x === b);
     refresh().catch(err => toast(err.message, true));
+  }
+  if (b.dataset.program) {
+    $('#query-search').value = b.dataset.program;
+    loadQueries({ reset: true }).catch(err => toast(err.message, true));
   }
   if (b.dataset.status) {
     queryStatus = b.dataset.status;
@@ -850,6 +863,40 @@ $('#check-update').addEventListener('click', e => quietly(action(e.currentTarget
   const info = await api.call('update:check');
   toast(info.updateAvailable ? t('toast.updateAvailable', { version: info.latest }) : t('toast.upToDate'));
 })));
+// A click on a notification: open the query log filtered to that domain.
+api.onNavigate(({ page: target, search = '', status = 'all' }) => {
+  if (target !== 'queries') return;
+  $('#query-search').value = search;
+  queryStatus = ['all', 'allowed', 'blocked', 'error'].includes(status) ? status : 'all';
+  press($('#query-status'), '[data-status]', x => x.dataset.status === queryStatus);
+  if (location.hash !== '#queries') location.hash = 'queries';
+  else loadQueries({ reset: true }).catch(err => toast(err.message, true));
+});
+
+/* ---------- Program detection & notifications ---------- */
+function renderPrograms(s) {
+  const p = s.programs || { state: 'unsupported' };
+  const toggle = $('#programs-toggle');
+  toggle.setAttribute('aria-checked', String(p.state === 'enabled' || p.state === 'starting'));
+  toggle.disabled = p.state === 'unsupported' || !!s.busy;
+  const [tone, key] = p.state === 'enabled' ? ['success', 'prog.on'] : p.state === 'starting' ? ['neutral', 'prog.starting']
+    : p.state === 'error' ? ['warning', 'prog.error'] : p.state === 'unsupported' ? ['neutral', 'prog.unsupported']
+    : p.state === 'unknown' ? ['neutral', 'checking'] : ['neutral', 'prog.off'];
+  $('#programs-status').className = `approval-status status-text tone-${tone}`;
+  $('#programs-status-text').textContent = t(key, { error: te(p.error || '') });
+  $('#notify-toggle').setAttribute('aria-checked', String(s.notifyThreats !== false));
+}
+$('#programs-toggle').addEventListener('click', e => {
+  const enabled = e.currentTarget.getAttribute('aria-checked') !== 'true';
+  e.currentTarget.setAttribute('aria-checked', String(enabled));
+  quietly(action(e.currentTarget, () => api.call('programs:set', { enabled }), enabled ? t('toast.progOn') : t('toast.progOff')));
+});
+$('#notify-toggle').addEventListener('click', e => {
+  const enabled = e.currentTarget.getAttribute('aria-checked') !== 'true';
+  e.currentTarget.setAttribute('aria-checked', String(enabled));
+  quietly(action(e.currentTarget, () => api.call('notify:set', { enabled }), enabled ? t('toast.notifyOn') : t('toast.notifyOff')));
+});
+
 // Download (with progress), then ask before Leise DNS quits for the install.
 let downloading = false;
 api.onUpdateProgress(({ received, total }) => {
